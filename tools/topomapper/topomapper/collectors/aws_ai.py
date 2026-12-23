@@ -15,9 +15,9 @@ foundation model is drawn when either:
 Why not "every model the API lists as available": Bedrock now turns most
 models on for everyone, so availability says the same about every account.
 Which models are actually offered is only visible in the count kept on the
-group. A policy that grants every model (a `*` resource, or
-AmazonBedrockFullAccess) is recorded as `granted_all_to`, not drawn as
-hundreds of nodes.
+group. A policy that grants every model (a `*` resource, as in
+AdministratorAccess, PowerUserAccess or AmazonBedrockFullAccess) is recorded
+as `granted_all_to`, not drawn as hundreds of nodes.
 
 A drawn model also gets `invocable`: false when the availability API says
 the account is not authorized, not entitled, or hasn't an agreement in
@@ -25,16 +25,22 @@ place (the common case for Anthropic models until their use-case form is
 filled in). A grant to a model nobody can call is worth seeing.
 
 Grants come from `GetAccountAuthorizationDetails`, which IAM collection
-uses too. Deny statements and permission boundaries aren't evaluated, so a
-grant is "an Allow exists", not "the call would succeed".
+uses too, for inline and customer-managed policies. AWS-managed policies
+are attached by reference, so the document of each one attached in the
+account is read with `GetPolicy` and `GetPolicyVersion`; if that is denied,
+only the well-known full-access ones are recognised, by name. Deny
+statements and permission boundaries aren't evaluated, so a grant is "an
+Allow exists", not "the call would succeed".
 """
 
 from __future__ import annotations
 
 import fnmatch
+import json
 import re
 from functools import lru_cache
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
 from ..model import AWS_BEDROCK, AWS_BEDROCK_MODEL, AWS_REGION, node_id
 from .aws import _boto_errors, _error_code, _paginate, partition_of_region
@@ -45,7 +51,11 @@ _NOT_OFFERED = frozenset({"UnknownOperationException", "ValidationException",
 _GEO_PREFIXES = frozenset({"us", "eu", "apac", "global", "us-gov", "jp", "au", "ca", "in", "ap"})
 _INVOKE = ("bedrock:invokemodel", "bedrock:invokemodelwithresponsestream", "bedrock:converse",
            "bedrock:conversestream")
-_FULL_ACCESS_POLICIES = frozenset({"AmazonBedrockFullAccess"})
+# AWS-managed policies known to allow invoking every model, for when their
+# documents can't be read.
+_FULL_ACCESS_POLICIES = frozenset({"AdministratorAccess", "PowerUserAccess",
+                                   "AmazonBedrockFullAccess"})
+_AWS_MANAGED = re.compile(r"^arn:[\w-]+:iam::aws:policy/")
 _MODEL_RESOURCE = re.compile(r"^arn:[\w-]+:bedrock:([\w*?-]*):[\w*?]*:"
                              r"(foundation-model|inference-profile)/(.+)$")
 _ALL = "*"
@@ -89,7 +99,12 @@ def base_model_id(text: str) -> str:
 # -- who is granted what -----------------------------------------------------------
 
 def _statements(document: Any) -> List[dict]:
-    if isinstance(document, str):
+    if isinstance(document, str):  # boto3 decodes documents; a raw URL-encoded one works too
+        try:
+            document = json.loads(unquote(document))
+        except ValueError:
+            return []
+    if not isinstance(document, dict):
         return []
     statements = (document or {}).get("Statement") or []
     return [statements] if isinstance(statements, dict) else [s for s in statements
@@ -111,10 +126,16 @@ def grants_in(document: Any) -> Tuple[Set[Tuple[str, str]], Set[str]]:
     for statement in _statements(document):
         if statement.get("Effect") != "Allow":
             continue
-        actions = [a.lower() for a in _list(statement.get("Action"))]
-        if not any(fnmatch.fnmatchcase(invoke, pattern) for pattern in actions
+        if "NotAction" in statement:   # PowerUserAccess: everything except IAM and a few more
+            excluded = [a.lower() for a in _list(statement.get("NotAction"))]
+            if all(any(fnmatch.fnmatchcase(invoke, pattern) for pattern in excluded)
                    for invoke in _INVOKE):
-            continue
+                continue
+        else:
+            actions = [a.lower() for a in _list(statement.get("Action"))]
+            if not any(fnmatch.fnmatchcase(invoke, pattern) for pattern in actions
+                       for invoke in _INVOKE):
+                continue
         for resource in _list(statement.get("Resource")):
             if resource == _ALL:
                 everywhere.add(_ALL)
@@ -187,15 +208,42 @@ def collect_grants(scope: Any, iam: Any) -> Grants:
         scope.warn(f"cannot read IAM policies for Bedrock grants ({_error_code(e)}); "
                    "only models in use are shown")
         return grants
+    aws_managed = sorted({a.get("PolicyArn") for _, d, _ in details
+                          for a in d.get("AttachedManagedPolicies") or []
+                          if _AWS_MANAGED.match(a.get("PolicyArn") or "")})
+    unread = _read_aws_managed(scope, iam, aws_managed, managed)
     for name, detail, inline_key in details:
         for inline in detail.get(inline_key) or []:
             grants.add(name, inline.get("PolicyDocument"))
         for attached in detail.get("AttachedManagedPolicies") or []:
-            if attached.get("PolicyName") in _FULL_ACCESS_POLICIES:
+            arn = attached.get("PolicyArn")
+            if arn in managed:
+                grants.add(name, managed[arn])
+            elif arn in unread and attached.get("PolicyName") in _FULL_ACCESS_POLICIES:
                 grants.add_full_access(name)
-            elif attached.get("PolicyArn") in managed:
-                grants.add(name, managed[attached["PolicyArn"]])
     return grants
+
+
+def _read_aws_managed(scope: Any, iam: Any, arns: Iterable[str], into: Dict[str, Any]) -> Set[str]:
+    """Add the default-version document of each AWS-managed policy to
+    `into`; the ARNs that couldn't be read. One warning covers them all."""
+    unread: Set[str] = set()
+    code = ""
+    for arn in arns:
+        try:
+            version = iam.get_policy(PolicyArn=arn)["Policy"]["DefaultVersionId"]
+            into[arn] = iam.get_policy_version(PolicyArn=arn, VersionId=version
+                                               )["PolicyVersion"].get("Document")
+        except _boto_errors() as e:
+            unread.add(arn)
+            code = code or _error_code(e)
+        except KeyError:
+            unread.add(arn)
+    if unread:
+        known = ", ".join(sorted(_FULL_ACCESS_POLICIES))
+        scope.warn(f"cannot read {len(unread)} AWS-managed policies for Bedrock grants "
+                   f"({code or 'no document'}); of those, only {known} are recognised, by name")
+    return unread
 
 
 # -- what is in use -----------------------------------------------------------------

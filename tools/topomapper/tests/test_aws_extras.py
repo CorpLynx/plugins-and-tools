@@ -219,6 +219,60 @@ class AiTest(AwsTestCase):
         self.assertEqual(first.dumps(), again.dumps())
 
 
+class AwsManagedGrantsTest(AwsTestCase):
+    """AWS-managed policies are attached by reference, so their documents
+    are read separately; moto ships the real ones when asked to."""
+
+    collect_ai, grant = AiTest.collect_ai, AiTest.grant
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"MOTO_IAM_LOAD_MANAGED_POLICIES": "true"})
+        env.start()
+        self.addCleanup(env.stop)
+        super().setUp()
+
+    def attach(self, role, *policies):
+        iam = self.grant(role, invoke_policy(foundation("not.a-model")), name="unrelated")
+        for policy in policies:
+            iam.attach_role_policy(RoleName=role, PolicyArn=f"arn:aws:iam::aws:policy/{policy}")
+
+    def test_admin_and_power_user_grant_every_model(self):
+        self.attach("admin", "AdministratorAccess")
+        self.attach("power", "PowerUserAccess")          # NotAction iam:*, organizations:*, ...
+        self.attach("reader", "ReadOnlyAccess")
+        self.attach("bedrock", "AmazonBedrockFullAccess")
+        topo = self.collect_ai()
+        group = topo.nodes[f"aws:bedrock:{ACCOUNT}:{REGION}"]
+        self.assertEqual(group.attrs["granted_all_to"], ["admin", "bedrock", "power"])
+        self.assertNotIn("warnings", topo.meta)
+
+    def test_unreadable_managed_policies_fall_back_to_known_names(self):
+        self.attach("power", "PowerUserAccess")
+        self.attach("reader", "ReadOnlyAccess")
+        self.overrides[("iam", None)] = lambda c: Overlay(
+            c, get_policy=denied("GetPolicy"))
+        topo = self.collect_ai()
+        self.assertEqual(topo.nodes[f"aws:bedrock:{ACCOUNT}:{REGION}"].attrs["granted_all_to"],
+                         ["power"])
+        self.assertEqual(sum("cannot read 2 AWS-managed policies" in w
+                             for w in topo.meta["warnings"]), 1)
+
+
+class GrantDocumentTest(unittest.TestCase):
+    def test_not_action_grants_unless_it_excludes_invoking(self):
+        def doc(*not_actions):
+            return {"Statement": [{"Effect": "Allow", "NotAction": list(not_actions),
+                                   "Resource": "*"}]}
+        self.assertEqual(aws_ai.grants_in(doc("iam:*"))[1], {"*"})
+        self.assertEqual(aws_ai.grants_in(doc("bedrock:*"))[1], set())
+        self.assertEqual(aws_ai.grants_in(doc("bedrock:Invoke*", "bedrock:Converse*"))[1], set())
+
+    def test_url_encoded_documents_are_read(self):
+        encoded = ("%7B%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%22"
+                   "bedrock%3A%2A%22%2C%22Resource%22%3A%22%2A%22%7D%5D%7D")
+        self.assertEqual(aws_ai.grants_in(encoded)[1], {"*"})
+
+
 def trust(*principals, service=None):
     statements = [{"Effect": "Allow", "Action": "sts:AssumeRole",
                    "Principal": {"AWS": list(principals)} if principals else {}}]

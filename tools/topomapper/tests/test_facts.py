@@ -19,6 +19,11 @@ class NormaliseTest(unittest.TestCase):
         self.assertEqual(normalize_hostname("Core1.example.net"), "core1")
         self.assertEqual(normalize_hostname("nx1(FDO12345678)"), "nx1")
         self.assertEqual(normalize_hostname("192.0.2.5"), "192.0.2.5")
+        # LLDP neighbours without a system name are known by their chassis MAC.
+        self.assertEqual(normalize_hostname("001b.2c3d.4e5f"), "00:1b:2c:3d:4e:5f")
+        self.assertEqual(normalize_hostname("00-1B-2C-3D-4E-5F"), "00:1b:2c:3d:4e:5f")
+        self.assertNotEqual(normalize_hostname("001b.2c3d.4e5f"),
+                            normalize_hostname("001b.2c3d.9999"))
         self.assertEqual(device_id("CORE1"), "net:device:core1")
 
     def test_roles(self):
@@ -78,3 +83,40 @@ class FactsToTopologyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MacNeighbourTest(unittest.TestCase):
+    """LLDP neighbours with no system name are reported by chassis MAC; one
+    whose management address belongs to a collected device is that device."""
+
+    def lldp(self, mac, ip, port="Gi0/1"):
+        return Neighbor("Gi0/0", mac, port, ip, "", [], "lldp")
+
+    def test_matched_by_management_or_interface_address(self):
+        topo = facts_to_topology([
+            DeviceFacts("seed", neighbors=[self.lldp("001b.2c3d.4e5f", "10.0.4.2"),
+                                           self.lldp("00:1b:2c:3d:99:99", "10.9.0.3")]),
+            DeviceFacts("sw-a", mgmt_ip="10.0.4.2"),
+            DeviceFacts("sw-b", interfaces=[Interface("Vlan9", ["10.9.0.3/24"])])])
+        self.assertEqual(sorted(topo.nodes), ["net:device:seed", "net:device:sw-a",
+                                              "net:device:sw-b"])
+        self.assertEqual(sorted((l.source, l.target) for l in topo.links.values()
+                                if l.kind == "physical"),
+                         [("net:device:seed", "net:device:sw-a"),
+                          ("net:device:seed", "net:device:sw-b")])
+
+    def test_unknown_or_shared_addresses_keep_the_mac_node(self):
+        topo = facts_to_topology([
+            DeviceFacts("seed", neighbors=[self.lldp("001b.2c3d.4e5f", "10.0.4.1"),
+                                           self.lldp("001b.2c3d.9999", "10.0.4.99")]),
+            # An HSRP-style address both routers carry: it can't say which one.
+            DeviceFacts("r1", interfaces=[Interface("Vlan4", ["10.0.4.1/24"])]),
+            DeviceFacts("r2", interfaces=[Interface("Vlan4", ["10.0.4.1/24"])])], infer_l3=False)
+        self.assertEqual(topo.nodes["net:device:00:1b:2c:3d:4e:5f"].attrs["discovered"], "neighbor")
+        self.assertIn("net:device:00:1b:2c:3d:99:99", topo.nodes)
+
+    def test_named_neighbours_are_not_matched_by_address(self):
+        topo = facts_to_topology([
+            DeviceFacts("seed", neighbors=[self.lldp("phone7", "10.0.4.2")]),
+            DeviceFacts("sw-a", mgmt_ip="10.0.4.2")])
+        self.assertIn("net:device:phone7", topo.nodes)

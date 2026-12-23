@@ -384,6 +384,15 @@ class RenderTest(unittest.TestCase):
                     self.assertNotIn("<lab>", label.group(1))
         self.assertIn("vpn-01", text)
 
+    def test_mermaid_edge_labels_are_quoted(self):
+        """Unquoted edge text can't hold parentheses, and the AWS collector
+        labels named VPNs and peerings "name (id)"."""
+        topo = hybrid_topology()
+        vpn = next(l for l in topo.links.values() if l.kind == "vpn")
+        vpn.label = 'hq-vpn (vpn-01) "x" |y|'
+        line = next(l for l in render(topo, "mermaid").splitlines() if "hq-vpn" in l)
+        self.assertRegex(line, r'-\.-\|"hq-vpn \(vpn-01\) #quot;x#quot; #124;y#124;[^"|]*"\| ')
+
     def test_dot(self):
         topo = hybrid_topology()
         text = render(topo, "dot")

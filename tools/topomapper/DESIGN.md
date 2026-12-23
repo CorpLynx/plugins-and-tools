@@ -63,7 +63,7 @@ IDs are deterministic, so the same thing collected twice, or from two sources, g
 
 Both collectors describe themselves in `meta` the same way: `collector`, `collected_at`, and `accounts` (and, for `aws-org`, `ous`) as sorted lists of IDs. `topomapper aws` also records `regions` and `region_source`.
 | site | `net:site:<lower-case name>` |
-| device | `net:device:<normalize_hostname(name)>`; use `facts.device_id()` |
+| device | `net:device:<normalize_hostname(name)>`; use `facts.device_id()`. A MAC address (an LLDP neighbour with no system name) is written `00:1b:2c:3d:4e:5f`, and such a neighbour takes the ID of the collected device that owns its management address, when exactly one does |
 | segment | `net:segment:<cidr>` |
 | external | `ext:external:<what>`, e.g. `ext:external:internet` |
 

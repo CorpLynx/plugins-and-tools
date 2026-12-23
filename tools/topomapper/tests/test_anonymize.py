@@ -463,3 +463,122 @@ class InventoryTest(unittest.TestCase):
         kept = next(n for n in strict.by_kind("aws-resource") if n.attrs["service"] == "kms").attrs
         self.assertEqual(sorted(kept), ["arn", "found_by", "relationships", "resource_id",
                                         "resource_type", "service"])
+
+class StructureIsNeverRenamedTest(unittest.TestCase):
+    """A name is a regex over every string, so a name that is also a word
+    used by the schema must not rewrite kinds, keys, IDs or vocabularies."""
+
+    def sample(self):
+        t = Topology()
+        acct, region = f"aws:account:{ACCOUNT}", f"aws:region:{ACCOUNT}:us-east-1"
+        t.add_node(acct, "account", f"lab ({ACCOUNT})", account_id=ACCOUNT)
+        t.add_node(region, "region", "us-east-1", acct, region="us-east-1")
+        t.add_node(f"aws:vpc:{VPC}", "vpc", f"transit ({VPC})", region, vpc_id=VPC,
+                   tags={"Name": "transit", "Cloud": "aws", "Tier": "private", "Zone": "east"})
+        t.add_node(f"aws:subnet:{SUBNET}", "subnet", f"public ({SUBNET})", f"aws:vpc:{VPC}",
+                   subnet_id=SUBNET, public=True)
+        t.add_node("aws:nat:nat-0123456789abcdef0", "nat-gateway", "nat-0123456789abcdef0",
+                   f"aws:subnet:{SUBNET}", connectivity="public", private_ips=["10.0.0.5"])
+        t.add_node("aws:tgw:tgw-0123456789abcdef0", "transit-gateway", "tgw-0123456789abcdef0",
+                   region)
+        t.add_node("net:device:mgmt", "device", "mgmt", mgmt_ip="10.0.0.9", role="core")
+        t.add_node("ext:external:aws-public", "external", "AWS public services")
+        t.add_link("tgw-attachment", "aws:tgw:tgw-0123456789abcdef0", f"aws:vpc:{VPC}",
+                   key="tgw-attach-0123456789abcdef0")
+        return t
+
+    def test_kinds_keys_ids_and_vocabularies_survive_common_word_names(self):
+        out = anon.anonymize(self.sample(), ips="keep")
+        self.assertEqual(out.validate(), [])
+        self.assertEqual(sorted({n.kind for n in out.nodes.values()}), [
+            "account", "device", "external", "nat-gateway", "region", "subnet",
+            "transit-gateway", "vpc"])
+        nat = out.by_kind("nat-gateway")[0]
+        self.assertEqual(nat.attrs, {"connectivity": "public", "private_ips": ["10.0.0.5"]})
+        self.assertIn("mgmt_ip", out.by_kind("device")[0].attrs)
+        self.assertEqual(out.by_kind("device")[0].attrs["role"], "core")
+        self.assertIn("ext:external:aws-public", out.nodes)
+        self.assertTrue(all(n.id.startswith(("aws:", "net:", "ext:")) for n in out.nodes.values()))
+        self.assertEqual(out.by_kind("region")[0].label, "us-east-1")
+        vpc = out.by_kind("vpc")[0]
+        self.assertNotIn("transit", vpc.label)
+        self.assertEqual(vpc.attrs["tags"]["Cloud"], vpc.attrs["tags"]["Cloud"].lower())
+        self.assertRegex(vpc.attrs["tags"]["Cloud"], r"^tag-\d+$")    # whole values still go
+        self.assertNotIn("warnings", out.meta)
+
+    def test_ids_and_addresses_in_tag_values_get_their_own_fakes(self):
+        t = self.sample()
+        t.nodes[f"aws:vpc:{VPC}"].attrs["tags"].update(
+            {"PeerAccount": OTHER, "PeerVpc": VPC, "Egress": "8.8.4.4"})
+        t.add_node(f"aws:account:{OTHER}", "account", OTHER, account_id=OTHER)
+        for keep_names in (False, True):
+            out = anon.anonymize(t, ips="public", keep_names=keep_names)
+            tags = out.by_kind("vpc")[0].attrs["tags"]
+            other = next(n for n in out.by_kind("account") if n.label == n.attrs["account_id"])
+            self.assertEqual(tags["PeerAccount"], other.attrs["account_id"], keep_names)
+            self.assertEqual(tags["PeerVpc"], out.by_kind("vpc")[0].attrs["vpc_id"])
+            self.assertTrue(tags["Egress"].startswith("192.0.2."))
+            self.assertNotIn("warnings", out.meta)
+
+    def test_hosts_named_by_their_address_keep_an_address(self):
+        t = Topology()
+        t.add_node("net:device:192.168.1.20", "device", "192.168.1.20", mgmt_ip="192.168.1.20")
+        node = anon.anonymize(t, ips="keep").by_kind("device")[0]
+        self.assertEqual((node.label, node.attrs["mgmt_ip"]), ("192.168.1.20", "192.168.1.20"))
+
+
+class LeaksTest(unittest.TestCase):
+    def sample(self):
+        t = Topology({"collector": "devices", "seeds": ["edge9.corp.example"], "contacted": 2,
+                      "failed": 1, "warnings": ["/home/dana/rancid/edge9.cfg: skipped",
+                                                "edge9 (8.8.4.4): authentication failed"]})
+        t.add_node("net:device:core1", "device", "core1", interfaces=[
+            {"name": "Gi1", "addresses": ["10.0.0.1/30"], "vrf": "PAYMENTS-PROD"}])
+        t.add_node("aws:cgw:cgw-0123456789abcdef0", "customer-gateway", "cgw-0123456789abcdef0",
+                   ip="8.8.8.8", asn=13335)
+        t.add_node("aws:tgw:tgw-0123456789abcdef0", "transit-gateway", "tgw-0123456789abcdef0",
+                   asn=64512)
+        role = f"aws:iam-role:{ACCOUNT}:deployer"
+        t.add_node(role, "iam-role", "deployer", path="/acmecorp/", role_name="deployer",
+                   trusted_federated=[f"arn:aws:iam::{ACCOUNT}:saml-provider/AcmeOkta"])
+        t.add_node(f"aws:eks-cluster:{ACCOUNT}:us-east-1:k", "eks-cluster", "kluster",
+                   role_arn=f"arn:aws:iam::{ACCOUNT}:role/acme-eks-service")
+        t.add_node(f"aws:bedrock:{ACCOUNT}:us-east-1", "bedrock", "Amazon Bedrock",
+                   provisioned_throughput=[{"name": "acme-claims-pt", "model_units": 1}])
+        t.add_node("aws:resource:arn:aws:sqs:us-east-1:111122223333:q", "aws-resource", "queue-x",
+                   relationships=[{"relation": "Is associated with", "type": "AWS::S3::Bucket",
+                                   "id": "acme-ledger-bucket"}])
+        return t
+
+    def test_run_metadata_and_nested_names_are_replaced(self):
+        for strict in (False, True):
+            out = anon.anonymize(self.sample(), ips="public", strict=strict)
+            text = dumped(out)
+            for original in ("dana", "edge9", "corp.example", "8.8.4.4", "8.8.8.8", "PAYMENTS",
+                             "acmecorp", "AcmeOkta", "acme-eks", "acme-claims", "acme-ledger",
+                             "13335"):
+                self.assertNotIn(original, text, (original, strict))
+            self.assertEqual({k: out.meta[k] for k in ("collector", "contacted", "failed",
+                                                       "warnings_removed")},
+                             {"collector": "devices", "contacted": 2, "failed": 1,
+                              "warnings_removed": 2})
+            self.assertNotIn("seeds", out.meta)
+            self.assertNotIn("warnings", out.meta)
+        out = anon.anonymize(self.sample(), ips="public")
+        self.assertEqual(out.by_kind("customer-gateway")[0].attrs["asn"], 64496)
+        self.assertEqual(out.by_kind("transit-gateway")[0].attrs["asn"], 64512)   # private: kept
+
+    def test_leak_check_looks_for_addresses_in_ipredact_mode_too(self):
+        with mock.patch.object(anon, "_ipredact", side_effect=lambda text, key: text):
+            out = anon.anonymize(self.sample(), ips="ipredact")
+        self.assertIn("anonymize: 1 original public address(s) are still present in the output",
+                      out.meta["warnings"])
+
+    def test_public_fakes_avoid_real_documentation_addresses(self):
+        t = Topology()
+        t.add_node("aws:cgw:cgw-0123456789abcdef0", "customer-gateway", "cgw-0123456789abcdef0",
+                   ip="8.8.8.8")
+        t.add_node("net:device:r1", "device", "r1", interfaces=[
+            {"name": "e0", "addresses": ["192.0.2.1/24"]}])
+        out = anon.anonymize(t, ips="public")
+        self.assertNotEqual(out.by_kind("customer-gateway")[0].attrs["ip"], "192.0.2.1")

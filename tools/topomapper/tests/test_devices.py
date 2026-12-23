@@ -229,6 +229,19 @@ class DedupeTest(unittest.TestCase):
         self.assertEqual(sorted(network.logins), ["10.0.2.1", "10.0.2.2", "10.0.2.3"])
         self.assertEqual(collected(topo), ["p", "q", "r"])
 
+    def test_neighbours_known_only_by_mac_are_each_crawled(self):
+        network = FakeNetwork({
+            "10.0.4.1": DeviceFacts("seed", neighbors=[nbr("001b.2c3d.4e5f", "10.0.4.2"),
+                                                       nbr("001b.2c3d.9999", "10.0.4.3")]),
+            "10.0.4.2": DeviceFacts("sw-a"), "10.0.4.3": DeviceFacts("sw-b")})
+        topo = run_crawl(network, ["10.0.4.1"], allow=["10.0.4.0/24"])
+        self.assertEqual(sorted(network.logins), ["10.0.4.1", "10.0.4.2", "10.0.4.3"])
+        self.assertEqual(collected(topo), ["seed", "sw-a", "sw-b"])
+        self.assertEqual(sorted(topo.nodes), ["net:device:seed", "net:device:sw-a",
+                                              "net:device:sw-b"])   # no MAC-named duplicates
+        self.assertEqual(sorted(l.target for l in topo.links.values()),
+                         ["net:device:sw-a", "net:device:sw-b"])
+
 
 class FailureTest(unittest.TestCase):
     def test_failures_warn_and_others_continue(self):

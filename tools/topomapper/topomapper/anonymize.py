@@ -8,7 +8,13 @@ always becomes the same fake and the picture keeps its shape:
 * **AWS IDs** keep their prefix and length (`vpc-0a1b...` becomes
   `vpc-0000000000000001`); account IDs become `1000000000NN`.
 * **Names** (account, OU, policy, device and site names, Name tags and
-  other tag values) become `account-1`, `ou-2`, `device-3`, ...
+  other tag values) become `account-1`, `ou-2`, `device-3`, ... A name is
+  never replaced inside a kind, an attribute key, a vocabulary value
+  (`connectivity`, `state`, `region`...), an ID's `aws:vpc:` prefix or an
+  ARN's partition and service, so a VPC called "transit" can't rename
+  `transit-gateway`. Tag values that are common words (`prod`, `public`,
+  `aws`) or numbers are only replaced where they are the whole value.
+* **Public ASNs** move into the documentation range (64496-64511).
 * **Free text** (descriptions, serial numbers, source file names) is
   replaced whole.
 * **Addresses** go through `ipredact` when it's installed, which keeps
@@ -19,7 +25,9 @@ always becomes the same fake and the picture keeps its shape:
 Nothing maps back: no key or table is written, so the fakes can't be undone.
 `--strict` also drops every attribute that isn't on a short list of known,
 non-free-text ones, for when an unfamiliar field might hold something
-personal. After rewriting, the output is searched for every original ID,
+personal. `meta` keeps only counts, account and OU IDs and timestamps: the
+run's warnings quote file paths, hostnames and error text verbatim, so they
+are dropped (`warnings_removed` says how many). After rewriting, the output is searched for every original ID,
 name and public address; any that survived is a warning (the value itself
 is never printed).
 """
@@ -33,10 +41,10 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .merge import read_topology
-from .model import NODE_KINDS, Topology
+from .model import LINK_KINDS, NODE_KINDS, Topology
 
 HELP = ("Replace account IDs, resource IDs, names, tags and addresses with consistent fakes, "
         "so a snapshot can be shared or committed.")
@@ -51,7 +59,7 @@ _SHORT = {  # Organizations IDs: root, organization, policy
     "o": re.compile(r"(?<![\w-])o-([0-9a-z]{10,32})(?![\w-])"),
     "p": re.compile(r"(?<![\w-])p-([0-9a-z]{8,32})(?![\w-])"),
 }
-_RESOURCE = re.compile(r"(?<![\w-])((?:[a-z]+-)*[a-z]+)-([0-9a-f]{17}|[0-9a-f]{8})(?![\w-])")
+_RESOURCE = re.compile(r"(?<![A-Za-z0-9-])((?:[a-z]+-)*[a-z]+)-([0-9a-f]{17}|[0-9a-f]{8})(?![A-Za-z0-9-])")
 _ACCOUNT = re.compile(r"(?<!\d)\d{12}(?!\d)")
 # IAM unique IDs (AROA... for a role, AIDA... for a user), which AWS Config
 # uses as their resource IDs, and UUIDs (KMS keys, stacks, ...).
@@ -74,6 +82,42 @@ _GENERIC = {"root", "main", "default", "internet"}
 _FREE_TEXT = {"description": "description", "comment": "comment", "serial": "serial",
               "sources": "source"}
 _MIN_NAME = 3
+# Words that are too common to search for inside other text: tag values like
+# these are only replaced where they are the whole value, and other names
+# like these aren't taken at all (`nat` would otherwise rewrite `nat-0abc`).
+_COMMON = frozenset("""
+    true false yes no on off none null enabled disabled active inactive public private shared
+    internal external managed owned prod production dev development test testing stage staging qa
+    uat sandbox demo aws amazon arn net ext vpc subnet igw eigw nat tgw vgw cgw vpn pcx rtb acl eni
+    vol snap ami vpce dxcon dxvif dxlag attach endpoint instance
+""".split()) | NODE_KINDS | LINK_KINDS
+# Values that are vocabularies, never names. IDs and addresses in them are
+# still replaced.
+_LITERAL_KEYS = frozenset("""
+    type state status connectivity role vendor platform device_type found_by source evidence rule
+    protocol protocols routing vif_type endpoint_type resource_type service region az az_id
+    inventory_sources scp_denied policy_types feature_set joined_method discovered principal
+    relation inference_types input_modalities output_modalities lifecycle capacity_type ami_type
+    instance_type instance_types trusted_services addons delegated_admin_for provider collector
+    region_source regions
+""".split())
+# Spans a name is never replaced inside: an ID's namespace and kind, an ARN's
+# partition and service, region and AZ names, and kind words.
+_KEEP = re.compile(
+    r"(?<![A-Za-z0-9-])(?:aws|net|ext):[a-z0-9-]+:"
+    r"|(?<![A-Za-z0-9-])arn:aws[a-z-]*:[a-z0-9-]*:"
+    r"|(?<![A-Za-z0-9-])[a-z]{2}(?:-gov|-iso[a-z]?)?-[a-z]+-\d{1,2}[a-z]?(?![A-Za-z0-9-])"
+    r"|(?<![A-Za-z0-9-])(?:" + "|".join(sorted(
+        map(re.escape, NODE_KINDS | LINK_KINDS | {"aws-public"}), key=lambda k: (-len(k), k)))
+    + r")(?![A-Za-z0-9-])")
+# Run metadata that is safe to keep (counts, IDs, timestamps). Everything
+# else (warnings, seeds, filter arguments) is dropped.
+_META_KEYS = frozenset("""
+    collector collected_at accounts ous regions region_source organization management_account
+    networks hosts files devices contacted failed stitched sources
+""".split())
+_PRIVATE_ASNS = ((64496, 65551), (4200000000, 4294967295), (0, 0), (23456, 23456))
+_AMAZON_ASNS = frozenset({7224, 9059, 10124, 14618, 16509, 17493, 17943})
 IPREDACT_TIMEOUT = 300
 
 # Attributes --strict keeps: everything DESIGN.md documents that isn't
@@ -101,6 +145,7 @@ _SAFE_KEYS = frozenset("""
 """.split())
 _DOC_NETS = (ipaddress.ip_network("192.0.2.0/24"), ipaddress.ip_network("198.51.100.0/24"),
              ipaddress.ip_network("203.0.113.0/24"))
+_DOC_NET6 = ipaddress.ip_network("2001:db8::/32")
 
 
 class _Mapper:
@@ -115,7 +160,11 @@ class _Mapper:
         self.free: Dict[Tuple[str, str], str] = {}
         self.ipv4: Dict[str, str] = {}
         self.ipv6: Dict[str, str] = {}
-        self._rx: Optional["re.Pattern[str]"] = None
+        self.public: Set[str] = set()          # public addresses in the input, for the leak check
+        self.documentation: Set[str] = set()   # documentation addresses in the input
+        self.exact: Set[str] = set()           # names only replaced where they're the whole value
+        self.asns: Dict[int, int] = {}
+        self._index: Optional[_NameIndex] = None
 
     def _next(self, scope: str) -> int:
         self.counters[scope] = self.counters.get(scope, 0) + 1
@@ -124,17 +173,25 @@ class _Mapper:
     # -- names ------------------------------------------------------------------
 
     def want(self, name: Any, prefix: str, always: bool = False) -> None:
-        """Note a name to replace. Short or generic names are only kept when
+        """Note a name to replace. IDs and addresses are left to their own
+        fakes. Short, generic or common names and numbers are only kept when
         `always`, and then only replaced where they stand alone (a tag
         value), never inside other text."""
         if not isinstance(name, str) or not name.strip():
             return
         name = name.strip()
+        if name.startswith("arn:"):
+            name = _arn_name(name) or ""
+            if not name:
+                return
         key = name.lower()
-        if key in self.pending:
+        if key in self.pending or self._is_id(name) or _is_address(name):
             return
-        if not always and (len(name) < _MIN_NAME or key in _GENERIC or self._is_id(name)):
-            return
+        if (len(name) < _MIN_NAME or key in _GENERIC or key in _COMMON
+                or not re.search(r"[A-Za-z]", name)):
+            if not always:
+                return
+            self.exact.add(key)
         self.pending[key] = (name, prefix, always)
 
     def assign_names(self) -> None:
@@ -146,7 +203,7 @@ class _Mapper:
             while fake.lower() in self.taken:
                 fake = f"{prefix}-{self._next('name:' + prefix)}"
             self.names[key] = fake
-        self._rx = None
+        self._index = None
 
     def known_name(self, name: str) -> Optional[str]:
         return self.names.get(name.strip().lower())
@@ -155,14 +212,10 @@ class _Mapper:
         return any(rx.fullmatch(text) for rx in (_OU, _RESOURCE, _ACCOUNT, _UNIQUE, _UUID,
                                                  *_SHORT.values()))
 
-    def _name_rx(self) -> Optional["re.Pattern[str]"]:
-        if self._rx is None:
-            usable = [n for n in self.names if len(n) >= _MIN_NAME and n not in _GENERIC]
-            if not usable:
-                return None
-            alt = "|".join(re.escape(n) for n in sorted(usable, key=lambda n: (-len(n), n)))
-            self._rx = re.compile(rf"(?<![A-Za-z0-9])(?:{alt})(?![A-Za-z0-9])", re.I)
-        return self._rx
+    def _name_index(self) -> "_NameIndex":
+        if self._index is None:
+            self._index = _NameIndex(n for n in self.names if n not in self.exact)
+        return self._index
 
     # -- identifiers ------------------------------------------------------------
 
@@ -177,10 +230,22 @@ class _Mapper:
         return self.ids[key]
 
     def scan(self, text: str) -> None:
-        """Note every identifier already in the input, so a fake never
-        lands on a real one."""
+        """Note every identifier and address already in the input, so a fake
+        never lands on a real one and the leak check knows what to look for."""
         for rx in (_OU, _RESOURCE, _OIDC, _ACCOUNT, _EMAIL, _UNIQUE, _UUID, *_SHORT.values()):
             self.taken.update(m.group(0) for m in rx.finditer(text))
+        for rx in (_IPV4, _IPV6):
+            for m in rx.finditer(text):
+                try:
+                    ip = ipaddress.ip_address(m.group(0))
+                except ValueError:
+                    continue
+                if ip.is_global:
+                    self.public.add(m.group(0))
+                elif ip.version == 4 and any(ip in net for net in _DOC_NETS):
+                    self.documentation.add(str(ip))
+                elif ip.version == 6 and ip in _DOC_NET6:
+                    self.documentation.add(ip.compressed)
 
     def identifiers(self, text: str) -> str:
         def ou(m):
@@ -217,12 +282,15 @@ class _Mapper:
             if not ip.is_global:
                 return m.group(0)
             if m.group(0) not in self.ipv4:
-                n = len(self.ipv4)
-                if n >= 254 * len(_DOC_NETS):
-                    raise ValueError("more public IPv4 addresses than the documentation ranges "
-                                     "hold; use --ips ipredact or --ips keep")
-                net = _DOC_NETS[n // 254]
-                self.ipv4[m.group(0)] = str(net.network_address + n % 254 + 1)
+                while True:
+                    n = self._next("ipv4") - 1
+                    if n >= 254 * len(_DOC_NETS):
+                        raise ValueError("more public IPv4 addresses than the documentation "
+                                         "ranges hold; use --ips ipredact or --ips keep")
+                    fake = str(_DOC_NETS[n // 254].network_address + n % 254 + 1)
+                    if fake not in self.documentation:
+                        break
+                self.ipv4[m.group(0)] = fake
             return self.ipv4[m.group(0)]
 
         def v6(m):
@@ -234,19 +302,49 @@ class _Mapper:
                 return m.group(0)
             key = ip.compressed
             if key not in self.ipv6:
-                self.ipv6[key] = f"2001:db8::{len(self.ipv6) + 1:x}"
+                fake = f"2001:db8::{self._next('ipv6'):x}"
+                while fake in self.documentation:
+                    fake = f"2001:db8::{self._next('ipv6'):x}"
+                self.ipv6[key] = fake
             return self.ipv6[key]
 
         return _IPV6.sub(v6, _IPV4.sub(v4, text))
 
     # -- text and structure -------------------------------------------------------
 
-    def text(self, value: str) -> str:
-        rx = self._name_rx()
-        if rx is not None:
-            value = rx.sub(lambda m: self.names[m.group(0).lower()], value)
+    def text(self, value: str, names: bool = True) -> str:
+        if names:
+            value = self._names(value)
         value = self.identifiers(value)
         return self.public_addresses(value) if self.ips == "public" else value
+
+    def _names(self, value: str) -> str:
+        """Names replaced inside `value`, except inside the spans that are
+        structure (`_KEEP`) or another kind of identifier."""
+        index = self._name_index()
+        if not index.find(value):
+            return value
+        out, at = [], 0
+        for start, end, key in index.find(value, _kept_spans(value)):
+            out.append(value[at:start] + self.names[key])
+            at = end
+        return "".join(out) + value[at:]
+
+    def asn(self, value: Any) -> Any:
+        """A public ASN moved into the documentation range; private and
+        Amazon's own ASNs are kept."""
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return value
+        if isinstance(value, bool) or number in _AMAZON_ASNS or any(
+                low <= number <= high for low, high in _PRIVATE_ASNS):
+            return value
+        if number not in self.asns:
+            n = len(self.asns)
+            self.asns[number] = 64496 + n if n < 16 else 65536 + n - 16 if n < 32 else 4200000000 + n
+        fake = self.asns[number]
+        return fake if isinstance(value, int) else str(fake)
 
     def free_text(self, key: str, value: str) -> str:
         pair = (key, value)
@@ -254,28 +352,147 @@ class _Mapper:
             self.free[pair] = f"{_FREE_TEXT[key]}-{self._next('free:' + key)}"
         return self.free[pair]
 
+    def rewrite(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """The whole topology, rewritten. Kinds are structure and stay as
+        they are; IDs, labels, parents and link ends are text."""
+        out = {k: v for k, v in data.items() if k not in ("meta", "nodes", "links")}
+        out["meta"] = self.meta(data.get("meta") or {})
+        for section in ("nodes", "links"):
+            out[section] = [self._item(item) for item in data.get(section, [])]
+        return out
+
+    def _item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        out = {}
+        for k, v in item.items():
+            if k == "attrs":
+                out[k] = self.walk(v)
+            elif k != "kind" and isinstance(v, str):
+                out[k] = self.text(v)
+            else:
+                out[k] = v
+        return out
+
+    def meta(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        out = {k: self.walk(v, k) for k, v in meta.items() if k in _META_KEYS and k != "sources"}
+        if isinstance(meta.get("sources"), list):
+            out["sources"] = [self.meta(m) for m in meta["sources"] if isinstance(m, dict)]
+        dropped = len(meta.get("warnings") or [])
+        if dropped:
+            out["warnings_removed"] = dropped
+        return out
+
     def walk(self, obj: Any, key: str = "") -> Any:
         if isinstance(obj, dict):
             out = {}
             for k, v in obj.items():
-                new_key = self.text(k) if isinstance(k, str) else k
                 if k == "tags" and isinstance(v, dict):
-                    out[new_key] = {self.text(tk): self._tag_value(tv) for tk, tv in v.items()}
+                    out[k] = {self.text(tk): self._tag_value(tv) for tk, tv in v.items()}
                 else:
-                    out[new_key] = self.walk(v, k)
+                    out[self._key(k)] = self.walk(v, k)
             return out
         if isinstance(obj, list):
             return [self.walk(v, key) for v in obj]
+        if key == "asn":
+            return self.asn(obj)
         if isinstance(obj, str):
             if key in _FREE_TEXT and obj:
                 return self.free_text(key, obj)
-            return self.text(obj)
+            return self.text(obj, names=key not in _LITERAL_KEYS)
         return obj
+
+    def _key(self, key: Any) -> Any:
+        """Attribute keys are structure; only a key that is a node ID (as
+        in an l3 link's `addresses`) is rewritten, like the ID itself."""
+        if not isinstance(key, str):
+            return key
+        return self.text(key) if ":" in key else self.identifiers(key)
 
     def _tag_value(self, value: Any) -> Any:
         if not isinstance(value, str) or not value:
             return value
-        return self.known_name(value) or value
+        return self.known_name(value) or self.text(value)
+
+
+class _NameIndex:
+    """Finds names inside text, case-insensitively, where they stand as
+    whole words (no letter or digit just before or after). Names are looked
+    up by their first word, so the cost grows with the text, not with the
+    number of names, which a single regex alternation would."""
+
+    _WORD = re.compile(r"[A-Za-z0-9]+")
+
+    def __init__(self, names: Iterable[str]):
+        self.by_first: Dict[str, List[str]] = {}
+        for name in names:
+            first = self._WORD.match(name)
+            if first:  # a name that doesn't start with a letter or digit can't be found in text
+                self.by_first.setdefault(first.group(0).lower(), []).append(name.lower())
+        for candidates in self.by_first.values():
+            candidates.sort(key=lambda n: (-len(n), n))
+
+    def __bool__(self) -> bool:
+        return bool(self.by_first)
+
+    def find(self, text: str, keep: Iterable[Tuple[int, int]] = ()) -> List[Tuple[int, int, str]]:
+        """Non-overlapping (start, end, name) matches, leftmost and then
+        longest first, none of them overlapping a `keep` span."""
+        keep = list(keep)
+        if not self.by_first:
+            return []
+        found, at, lower = [], 0, None
+        for word in self._WORD.finditer(text):
+            if word.start() < at:
+                continue
+            candidates = self.by_first.get(word.group(0).lower())
+            if not candidates:
+                continue
+            lower = lower if lower is not None else text.lower()
+            start = word.start()
+            for name in candidates:
+                end = start + len(name)
+                if lower.startswith(name, start) and not (end < len(text) and text[end].isascii()
+                                                           and text[end].isalnum()) \
+                        and not any(start < k_end and k_start < end for k_start, k_end in keep):
+                    found.append((start, end, name))
+                    at = end
+                    break
+        return found
+
+
+def _is_address(text: str) -> bool:
+    try:
+        ipaddress.ip_interface(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _kept_spans(value: str) -> List[Tuple[int, int]]:
+    """Where in `value` names must not be replaced: structure, and the
+    identifiers and addresses that get fakes of their own."""
+    spans = [m.span() for m in _KEEP.finditer(value)]
+    for rx in (_UUID, _UNIQUE, _OU, *_SHORT.values(), _ACCOUNT, _EMAIL, _MAC, _IPV4, _IPV6):
+        spans.extend(m.span() for m in rx.finditer(value))
+    merged: List[Tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _arn_name(arn: Any) -> Optional[str]:
+    """The resource name at the end of an ARN in a customer's account
+    (`role/path/NAME`, `saml-provider/NAME`, `function:NAME`), or None for
+    AWS-owned ARNs such as managed policies and foundation models."""
+    if not isinstance(arn, str) or not arn.startswith("arn:"):
+        return None
+    parts = arn.split(":", 5)
+    if len(parts) < 6 or parts[4] in ("", "aws"):
+        return None
+    segments = [s for s in re.split(r"[/:]", parts[5]) if s and s != "*"]
+    return segments[-1] if len(segments) > 1 or "/" not in parts[5] else None
 
 
 def _harvest(topo: Topology, mapper: _Mapper, keep_names: bool) -> None:
@@ -297,6 +514,9 @@ def _harvest(topo: Topology, mapper: _Mapper, keep_names: bool) -> None:
             mapper.want(node.attrs.get(attr), prefix)
         if node.kind == "bedrock-model" and node.attrs.get("source") in ("custom", "imported"):
             mapper.want(node.label, "model")
+        if node.kind in ("iam-role", "iam-user") and isinstance(node.attrs.get("path"), str):
+            for segment in node.attrs["path"].split("/"):
+                mapper.want(segment, "path")
         policies = node.attrs.get("policies")
         if isinstance(policies, dict):
             for names in policies.values():
@@ -308,6 +528,7 @@ def _harvest(topo: Topology, mapper: _Mapper, keep_names: bool) -> None:
         m = _LABEL.match(link.label or "")
         if m:
             mapper.want(m.group(1), "resource")
+        mapper.want(link.attrs.get("vrf"), "vrf")
     for item in [*nodes, *links]:
         tags = item.attrs.get("tags")
         for value in tags.values() if isinstance(tags, dict) else ():
@@ -357,20 +578,24 @@ _STRUCTURAL = frozenset(NODE_KINDS) | {"true", "false", "null", "none"}
 
 def _survivors(mapper: _Mapper, text: str) -> Dict[str, int]:
     """How many originals of each sort are still in `text`."""
+    addresses = set(mapper.ipv4) | set(mapper.ipv6) | (mapper.public if mapper.ips != "keep" else set())
     found = {"identifier": sum(1 for o in mapper.originals if o in text),
-             "public address": sum(1 for o in list(mapper.ipv4) + list(mapper.ipv6)
+             "public address": sum(1 for o in addresses
                                    if re.search(rf"(?<![\w.:]){re.escape(o)}(?![\w:]|\.\d)", text))}
-    rest = text
-    for fake in sorted({*mapper.names.values(), *mapper.ids.values(), *mapper.free.values()},
-                       key=len, reverse=True):
-        rest = rest.replace(fake, "")
+    rest = _KEEP.sub("", text)
+    # Fakes for names and free text are all `<prefix>-<n>`: strip them by
+    # shape, in one pass, so a real name can't be found inside a fake.
+    prefixes = {fake.rsplit("-", 1)[0] for fake in [*mapper.names.values(), *mapper.free.values()]}
+    if prefixes:
+        alt = "|".join(re.escape(p) for p in sorted(prefixes, key=lambda p: (-len(p), p)))
+        rest = re.sub(rf"(?<![A-Za-z0-9])(?:{alt})-\d+(?![A-Za-z0-9])", "", rest)
+    for rx in (_UUID, _UNIQUE, _EMAIL, _OU, *_SHORT.values(), _RESOURCE, _MAC):
+        rest = rx.sub("", rest)
     rest = re.sub(r'"[^"\n]*":', "", rest)
-    names = [n for n in mapper.names if len(n) >= _MIN_NAME and n not in _GENERIC
-             and n not in _STRUCTURAL]
-    if names:
-        alt = "|".join(re.escape(n) for n in names)
-        found["name"] = len(set(m.group(0).lower() for m in re.finditer(
-            rf"(?<![A-Za-z0-9])(?:{alt})(?![A-Za-z0-9])", rest, re.I)))
+    index = _NameIndex(n for n in mapper.names if len(n) >= _MIN_NAME and n not in _GENERIC
+                       and n not in _STRUCTURAL and n not in mapper.exact)
+    if index:
+        found["name"] = len({name for _, _, name in index.find(rest)})
     return {k: v for k, v in found.items() if v}
 
 
@@ -389,12 +614,28 @@ def _harvest_lists(attrs: Dict[str, Any], mapper: "_Mapper") -> None:
     for principal in attrs.get("trusted_principals") or []:
         if isinstance(principal, dict):
             mapper.want(principal.get("name"), principal.get("type") or "principal")
-    for key, prefix in (("nodegroups", "nodegroup"), ("fargate_profiles", "profile")):
+    for key, prefix in (("nodegroups", "nodegroup"), ("fargate_profiles", "profile"),
+                        ("provisioned_throughput", "throughput")):
         for item in attrs.get(key) or []:
             if isinstance(item, dict):
                 mapper.want(item.get("name"), prefix)
                 for namespace in item.get("namespaces") or []:
                     mapper.want(namespace, "namespace")
+    for interface in attrs.get("interfaces") or []:
+        if isinstance(interface, dict):
+            mapper.want(interface.get("vrf"), "vrf")
+    mapper.want(attrs.get("vrf"), "vrf")
+    for relationship in attrs.get("relationships") or []:
+        if isinstance(relationship, dict):
+            mapper.want(relationship.get("name"), "resource")
+            rid = relationship.get("id")
+            mapper.want(_arn_name(rid) if isinstance(rid, str) and rid.startswith("arn:") else rid,
+                        "resource")
+    for key in ("arn", "role_arn"):
+        mapper.want(_arn_name(attrs.get(key)), "resource")
+    for federated in attrs.get("trusted_federated") or []:
+        if isinstance(federated, str) and ":saml-provider/" in federated:
+            mapper.want(_arn_name(federated), "provider")
 
 
 def anonymize(topo: Topology, ips: str = "public", keep_names: bool = False,
@@ -405,7 +646,7 @@ def anonymize(topo: Topology, ips: str = "public", keep_names: bool = False,
     mapper = _Mapper(ips)
     mapper.scan(topo.dumps())
     _harvest(topo, mapper, keep_names)
-    data = mapper.walk(json.loads(topo.dumps()))
+    data = mapper.rewrite(json.loads(topo.dumps()))
     if strict:
         for item in data.get("nodes", []) + data.get("links", []):
             if "attrs" in item:
@@ -420,11 +661,27 @@ def anonymize(topo: Topology, ips: str = "public", keep_names: bool = False,
         text = _ipredact(text, ip_key_file)
     out = Topology.loads(text)
     _canonical_links(out)
-    for what, count in _survivors(mapper, out.dumps()).items():
+    for what, count in _survivors(mapper, _checkable(out)).items():
         out.warn(f"anonymize: {count} original {what}(s) are still present in the output")
     for problem in out.validate():
         out.warn(f"anonymize: {problem}")
     return out
+
+
+def _checkable(topo: Topology) -> str:
+    """The output as text for the leak check, without kinds and vocabulary
+    values: a device called "server" must not count as surviving in every
+    `device_type: server`."""
+    def strip(value: Any, key: str = "") -> Any:
+        if isinstance(value, dict):
+            return {k: strip(v, k) for k, v in value.items() if k not in _LITERAL_KEYS}
+        if isinstance(value, list):
+            return [strip(v, key) for v in value]
+        return value
+    data = topo.to_dict()
+    for item in data["nodes"] + data["links"]:
+        item.pop("kind", None)
+    return json.dumps(strip(data), indent=2, sort_keys=True)
 
 
 def _ipredact_command() -> List[str]:

@@ -69,16 +69,16 @@ flowchart TB
     n_net_device_rtr2(("rtr2<br>10.255.0.3<br>ISR4331"))
     n_net_device_srv1("srv1<br>10.20.0.10")
   end
-  n_aws_dx_connection_dxcon_01 ==>|dxvif-01<br>VLAN 101 · transit| n_aws_dx_gateway_dxgw_01
-  n_aws_dx_gateway_dxgw_01 ===|dxgw-assoc-01| n_aws_transit_gateway_tgw_01
-  n_net_device_rtr1 -.-|10.0.255.0/30| n_net_device_rtr2
+  n_aws_dx_connection_dxcon_01 ==>|"dxvif-01<br>VLAN 101 · transit"| n_aws_dx_gateway_dxgw_01
+  n_aws_dx_gateway_dxgw_01 ===|"dxgw-assoc-01"| n_aws_transit_gateway_tgw_01
+  n_net_device_rtr1 -.-|"10.0.255.0/30"| n_net_device_rtr2
   n_ext_external_internet --- n_net_device_fw1
   n_net_device_acc1 --- n_net_device_ap1
   n_net_device_acc1 --- n_net_device_phone1
   n_net_device_acc1 --- n_net_device_core1
   n_net_device_acc1 --- n_net_device_core2
   n_net_device_acc2 --- n_net_device_srv1
-  n_net_device_acc2 ---|R#amp;D #lt;lab#gt; #quot;core#quot; 'x'| n_net_device_lab1
+  n_net_device_acc2 ---|"R#amp;D #lt;lab#gt; #quot;core#quot; 'x'"| n_net_device_lab1
   n_net_device_acc2 --- n_net_device_core1
   n_net_device_acc2 --- n_net_device_core2
   n_net_device_core1 --- n_net_device_core2
@@ -89,15 +89,15 @@ flowchart TB
   n_net_device_core2 --- n_net_device_rtr2
   n_net_device_fw1 --- n_net_device_rtr1
   n_net_device_fw1 --- n_net_device_rtr2
-  n_net_device_fw1 ---|10.10.0.1| n_net_segment_10_10_0_0_24
-  n_net_device_rtr1 ---|10.10.0.2| n_net_segment_10_10_0_0_24
-  n_net_device_rtr2 ---|10.10.0.3| n_net_segment_10_10_0_0_24
-  n_aws_customer_gateway_cgw_01 -.-|cgw-ip 203.0.113.10| n_net_device_rtr1
-  n_aws_transit_gateway_tgw_01 ---|tgw-attach-00| n_aws_vpc_vpc_00
-  n_aws_transit_gateway_tgw_01 ---|tgw-attach-01| n_aws_vpc_vpc_01
-  n_aws_vpc_vpc_00 -.-|pcx-01| n_aws_vpc_vpc_01
-  n_aws_vpc_vpc_00 -.-|pcx-02| n_aws_vpc_vpc_0ext
-  n_aws_customer_gateway_cgw_01 -.-|vpn-01<br>BGP · 1/2 tunnels up| n_aws_transit_gateway_tgw_01
+  n_net_device_fw1 ---|"10.10.0.1"| n_net_segment_10_10_0_0_24
+  n_net_device_rtr1 ---|"10.10.0.2"| n_net_segment_10_10_0_0_24
+  n_net_device_rtr2 ---|"10.10.0.3"| n_net_segment_10_10_0_0_24
+  n_aws_customer_gateway_cgw_01 -.-|"cgw-ip 203.0.113.10"| n_net_device_rtr1
+  n_aws_transit_gateway_tgw_01 ---|"tgw-attach-00"| n_aws_vpc_vpc_00
+  n_aws_transit_gateway_tgw_01 ---|"tgw-attach-01"| n_aws_vpc_vpc_01
+  n_aws_vpc_vpc_00 -.-|"pcx-01"| n_aws_vpc_vpc_01
+  n_aws_vpc_vpc_00 -.-|"pcx-02"| n_aws_vpc_vpc_0ext
+  n_aws_customer_gateway_cgw_01 -.-|"vpn-01<br>BGP · 1/2 tunnels up"| n_aws_transit_gateway_tgw_01
   classDef aws fill:#F4EFFF,stroke:#8C4FFF,color:#232F3E
   class n_aws_dx_gateway_dxgw_01,n_aws_customer_gateway_cgw_01,n_aws_dx_connection_dxcon_01,n_aws_transit_gateway_tgw_01,n_aws_nat_gateway_nat_00,n_aws_internet_gateway_igw_00,n_aws_nat_gateway_nat_01,n_aws_internet_gateway_igw_01,n_aws_vpc_endpoint_vpce_01,n_aws_vpn_gateway_vgw_01 aws
   classDef ec2 fill:#FFF1E5,stroke:#ED7100,color:#232F3E

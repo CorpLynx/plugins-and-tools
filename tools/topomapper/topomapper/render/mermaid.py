@@ -136,7 +136,9 @@ def render(topo: Topology, direction: str = "TB", title: str = "", link_labels: 
         plain, directed = ARROWS.get(link.kind, ("---", "-->"))
         arrow = directed if link.directed else plain
         middle = labels.link_labels(link)[0] if link_labels else []
-        label = f"|{'<br>'.join(text(l) for l in middle)}|" if middle else ""
+        # Quoted, like node labels: unquoted edge text can't hold "(" or ")",
+        # which every "name (vpn-0abc)" label has.
+        label = f"|\"{'<br>'.join(text(l) for l in middle)}\"|" if middle else ""
         lines.append(f"  {ids[link.source]} {arrow}{label} {ids[link.target]}")
 
     for cls in sorted(members):

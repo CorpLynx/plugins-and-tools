@@ -11,7 +11,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Set
 
 from .model import (LINK_L3, LINK_PHYSICAL, LINK_SEGMENT, NET_DEVICE, NET_SEGMENT, NET_SITE,
                     Topology, node_id)
@@ -97,14 +97,24 @@ def normalize_ifname(name: str) -> str:
 def normalize_hostname(name: str) -> str:
     """Lower-case and drop the domain: CDP reports "core1.example.net" for a
     device whose own prompt says "core1". Also strips the "(serial)" suffix
-    NX-OS appends in CDP."""
+    NX-OS appends in CDP.
+
+    A MAC address (an LLDP neighbour with no system name is known by its
+    chassis ID) is kept whole, in one spelling: cutting `001b.2c3d.4e5f` at
+    the first dot would make every such neighbour `001b`."""
     name = re.sub(r"\(.*\)$", "", name.strip()).strip()
     try:
         ipaddress.ip_address(name)
         return name  # an address, not a name: keep the dots
     except ValueError:
         pass
+    if _MAC_RE.fullmatch(name):
+        digits = re.sub(r"[^0-9A-Fa-f]", "", name).lower()
+        return ":".join(digits[i:i + 2] for i in range(0, 12, 2))
     return name.split(".")[0].lower()
+
+
+_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}")
 
 
 def device_id(hostname: str) -> str:
@@ -143,7 +153,9 @@ def facts_to_topology(facts: Iterable[DeviceFacts], infer_l3: bool = True,
     * Every device becomes a node (inside a site container if it has one).
     * Every CDP/LLDP neighbour becomes a physical link. Neighbours that
       weren't collected themselves become device nodes marked
-      `discovered: "neighbor"`.
+      `discovered: "neighbor"`. A neighbour known only by its chassis MAC
+      (LLDP with no system name) is the collected device that owns its
+      management address, when exactly one does.
     * With `infer_l3`, interface addresses are grouped by subnet: a subnet
       shared by exactly two devices becomes an `l3` link (unless the two are
       already cabled together, in which case the cable gets the subnet), and
@@ -173,10 +185,11 @@ def facts_to_topology(facts: Iterable[DeviceFacts], infer_l3: bool = True,
             sources=[f.source] if f.source else None,
         )
 
+    owners = _address_owners(facts)
     for f in facts:
         did = device_id(f.hostname)
         for n in f.neighbors:
-            rid = device_id(n.remote_name)
+            rid = _neighbor_id(n, owners)
             if rid == did:
                 continue
             if rid not in collected:
@@ -192,6 +205,41 @@ def facts_to_topology(facts: Iterable[DeviceFacts], infer_l3: bool = True,
     if infer_l3:
         _infer_l3(topo, facts, excluded)
     return topo
+
+
+def _address_key(value: Optional[str]) -> Optional[str]:
+    """An address in one spelling (no prefix length), or None if `value`
+    isn't one."""
+    try:
+        return str(ipaddress.ip_interface(str(value).strip()).ip) if value else None
+    except ValueError:
+        return None
+
+
+def _address_owners(facts: Sequence[DeviceFacts]) -> Dict[str, Set[str]]:
+    """Each address a collected device has (its management address and its
+    interface addresses), and the devices that have it."""
+    owners: Dict[str, Set[str]] = {}
+    for f in facts:
+        did = device_id(f.hostname)
+        for value in [f.mgmt_ip] + [a for i in f.interfaces for a in i.addresses]:
+            key = _address_key(value)
+            if key:
+                owners.setdefault(key, set()).add(did)
+    return owners
+
+
+def _neighbor_id(n: Neighbor, owners: Dict[str, Set[str]]) -> str:
+    """The node a neighbour report points at. One named by its chassis MAC
+    can't match a hostname, so it is matched by its management address
+    instead, but only when a single collected device owns that address: an
+    HSRP address or a reused default must not merge two devices."""
+    rid = device_id(n.remote_name)
+    if _MAC_RE.fullmatch(n.remote_name.strip()):
+        found = owners.get(_address_key(n.remote_mgmt_ip) or "", set())
+        if len(found) == 1:
+            return next(iter(found))
+    return rid
 
 
 def _infer_l3(topo: Topology, facts: List[DeviceFacts], excluded) -> None:
