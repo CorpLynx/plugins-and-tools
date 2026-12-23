@@ -77,10 +77,12 @@ _LABEL = re.compile(r"^(.*\S) \(([^()]+)\)$")
 # Kinds whose label is the name a person gave the thing.
 _NAMED_KINDS = {"account": "account", "ou": "ou", "org-policy": "policy", "device": "device",
                 "site": "site", "iam-role": "role", "iam-user": "user", "eks-cluster": "cluster",
-                "aws-resource": "resource"}
+                "aws-resource": "resource", "container-host": "host", "container-group": "project",
+                "container-network": "network", "workload": "workload", "ingress": "ingress"}
 _GENERIC = {"root", "main", "default", "internet"}
 _FREE_TEXT = {"description": "description", "comment": "comment", "serial": "serial",
-              "sources": "source"}
+              "sources": "source", "image": "image", "sidecar_images": "image", "hosts": "hostname",
+              "host_path": "path", "container_path": "path", "volume": "volume", "schedule": "schedule"}
 _MIN_NAME = 3
 # Words that are too common to search for inside other text: tag values like
 # these are only replaced where they are the whole value, and other names
@@ -99,12 +101,13 @@ _LITERAL_KEYS = frozenset("""
     inventory_sources scp_denied policy_types feature_set joined_method discovered principal
     relation inference_types input_modalities output_modalities lifecycle capacity_type ami_type
     instance_type instance_types trusted_services addons delegated_admin_for provider collector
-    region_source regions
+    region_source regions workload_type audience engine engine_version proxy health driver scheme
+    built_from
 """.split())
 # Spans a name is never replaced inside: an ID's namespace and kind, an ARN's
 # partition and service, region and AZ names, and kind words.
 _KEEP = re.compile(
-    r"(?<![A-Za-z0-9-])(?:aws|net|ext):[a-z0-9-]+:"
+    r"(?<![A-Za-z0-9-])(?:aws|net|ext|ctr):[a-z0-9-]+:"
     r"|(?<![A-Za-z0-9-])arn:aws[a-z-]*:[a-z0-9-]*:"
     r"|(?<![A-Za-z0-9-])[a-z]{2}(?:-gov|-iso[a-z]?)?-[a-z]+-\d{1,2}[a-z]?(?![A-Za-z0-9-])"
     r"|(?<![A-Za-z0-9-])(?:" + "|".join(sorted(
@@ -114,7 +117,7 @@ _KEEP = re.compile(
 # else (warnings, seeds, filter arguments) is dropped.
 _META_KEYS = frozenset("""
     collector collected_at accounts ous regions region_source organization management_account
-    networks hosts files devices contacted failed stitched sources
+    networks hosts files view direction devices contacted failed stitched sources
 """.split())
 _PRIVATE_ASNS = ((64496, 65551), (4200000000, 4294967295), (0, 0), (23456, 23456))
 _AMAZON_ASNS = frozenset({7224, 9059, 10124, 14618, 16509, 17493, 17943})
@@ -142,6 +145,10 @@ _SAFE_KEYS = frozenset("""
     instance_types capacity_type ami_type desired min max
     resource_id found_by relationships relation inventory_sources resources summarized subnet_ids
     open_ports port protocol device_type os
+    workload_type replicas image health networks network_mode proxy ports host_port host_ip audience
+    front_port mounts host_path container_path volume read_only privileged engine_socket missing
+    problem note upstream hosts via engine engine_version internal driver unused containers ready
+    services ingress_class scheme sidecar_images schedule profiles built_from
 """.split())
 _DOC_NETS = (ipaddress.ip_network("192.0.2.0/24"), ipaddress.ip_network("198.51.100.0/24"),
              ipaddress.ip_network("203.0.113.0/24"))
@@ -508,6 +515,15 @@ def _harvest(topo: Topology, mapper: _Mapper, keep_names: bool) -> None:
             mapper.want(m.group(1), prefix)
         elif node.kind in _NAMED_KINDS and node.label and node.label != node.id:
             mapper.want(node.label, prefix)
+        if node.id.startswith("ctr:"):
+            # A compose service's name may only be in the ID, when its
+            # container was given another one.
+            for part in node.id.split(":", 3)[-1].split("/"):
+                mapper.want(part, prefix)
+            for attr in ("containers", "services", "profiles"):
+                for name in node.attrs.get(attr) or []:
+                    mapper.want(str(name).split(" (")[0], prefix)
+            mapper.want(node.attrs.get("ingress_class"), "class")
         if node.kind in ("device", "site"):
             mapper.want(node.id.rsplit(":", 1)[-1], prefix)
         for attr in ("name", "hostname", "device_name", "cluster_name", "role_name", "user_name"):

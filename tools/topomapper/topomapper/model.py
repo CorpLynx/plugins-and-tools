@@ -59,6 +59,12 @@ NET_DEVICE = "device"
 NET_SEGMENT = "segment"      # a multi-access L3 network shared by 3+ devices
 NET_EXTERNAL = "external"    # something outside the collected estate (internet, a peer)
 
+CTR_HOST = "container-host"        # a container engine's machine, a set of compose files, a cluster
+CTR_GROUP = "container-group"      # a compose project, stack, pod or Kubernetes namespace
+CTR_NETWORK = "container-network"
+CTR_WORKLOAD = "workload"          # a container, a compose service, a Deployment, ...
+CTR_INGRESS = "ingress"            # a Kubernetes Ingress or HTTPRoute
+
 NODE_KINDS = frozenset({
     AWS_ACCOUNT, AWS_REGION, AWS_VPC, AWS_AZ, AWS_SUBNET, AWS_IGW, AWS_EIGW, AWS_NAT,
     AWS_ENDPOINT, AWS_TGW, AWS_VGW, AWS_CGW, AWS_DX_CONNECTION, AWS_DX_GATEWAY, AWS_INSTANCE,
@@ -66,6 +72,7 @@ NODE_KINDS = frozenset({
     AWS_BEDROCK, AWS_BEDROCK_MODEL, AWS_IAM, AWS_IAM_ROLE, AWS_IAM_USER, AWS_EKS,
     AWS_SERVICE, AWS_RESOURCE,
     NET_SITE, NET_DEVICE, NET_SEGMENT, NET_EXTERNAL,
+    CTR_HOST, CTR_GROUP, CTR_NETWORK, CTR_WORKLOAD, CTR_INGRESS,
 })
 
 # -- link kinds --------------------------------------------------------------
@@ -84,11 +91,16 @@ LINK_STITCH = "stitch"                # on-prem device <-> AWS edge, found by me
 LINK_POLICY = "policy-attachment"     # organization policy -> root / OU / account
 LINK_TRUST = "iam-trust"              # account or principal -> the role it may assume
 LINK_RELATED = "related"              # an AWS Config relationship between two resources
+LINK_NETWORK = "network-member"       # workload -> container network
+LINK_ROUTE = "route"                  # reverse proxy or ingress -> the workload it sends to
+LINK_PUBLISH = "publish"              # clients -> a workload with a published port
+LINK_DEPENDS = "depends-on"           # workload -> workload it needs
 
 LINK_KINDS = frozenset({
     LINK_PHYSICAL, LINK_L3, LINK_SEGMENT, LINK_TGW_ATTACHMENT, LINK_TGW_PEERING,
     LINK_VPC_PEERING, LINK_VPN, LINK_VGW_ATTACHMENT, LINK_DX_VIF, LINK_DXGW_ASSOCIATION,
     LINK_STITCH, LINK_POLICY, LINK_TRUST, LINK_RELATED,
+    LINK_NETWORK, LINK_ROUTE, LINK_PUBLISH, LINK_DEPENDS,
 })
 
 

@@ -25,13 +25,17 @@ SHAPES = {
     "phone": '("{}")',
     "wireless-ap": '("{}")',
     "vpc-endpoint": '>"{}"]',
+    "proxy": '{{{{"{}"}}}}',
+    "ingress": '{{{{"{}"}}}}',
+    "database": '[("{}")]',
+    "container-network": '(["{}"])',
 }
 GATEWAYS = {"internet-gateway", "egress-only-internet-gateway", "nat-gateway", "vpn-gateway",
             "customer-gateway", "transit-gateway", "dx-connection", "dx-gateway"}
 ARROWS = {  # (undirected, directed)
     "l3": ("-.-", "-.->"), "vpn": ("-.-", "-.->"), "stitch": ("-.-", "-.->"),
     "vpc-peering": ("-.-", "-.->"), "tgw-peering": ("-.-", "-.->"), "iam-trust": ("-.-", "-.->"),
-    "dx-vif": ("===", "==>"), "dxgw-association": ("===", "==>"),
+    "depends-on": ("-.-", "-.->"), "dx-vif": ("===", "==>"), "dxgw-association": ("===", "==>"),
 }
 CLASSES = {
     "aws": "fill:#F4EFFF,stroke:#8C4FFF,color:#232F3E",
@@ -42,6 +46,8 @@ CLASSES = {
     "ext": "fill:#EEEEEE,stroke:#8A929C,color:#232F3E,stroke-dasharray:4 3",
     "ai": "fill:#E6F6F3,stroke:#01A88D,color:#232F3E",
     "iam": "fill:#FCE9EC,stroke:#DD344C,color:#232F3E",
+    "ctr": "fill:#FFFFFF,stroke:#326CE5,color:#232F3E",
+    "bad": "fill:#FDECEA,stroke:#C0392B,color:#232F3E,stroke-dasharray:4 3",
 }
 
 
@@ -81,8 +87,12 @@ def _class_of(vclass: str) -> Optional[str]:
         return "aws"
     if vclass == "firewall":
         return "fw"
-    if vclass == "external":
+    if vclass in ("external", "upstream"):
         return "ext"
+    if vclass in ("workload", "database"):
+        return "ctr"
+    if vclass == "missing":
+        return "bad"
     if vclass in styles.SHAPES:
         return "net"
     return None

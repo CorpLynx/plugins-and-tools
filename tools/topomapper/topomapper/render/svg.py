@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Tuple
 from ..aws_services import service_info
 from ..model import Topology
 from . import labels, styles
-from .layout import EDGE_LINE_H, LINE_H, Box, Layout, Route, edge_text_width
+from .layout import EDGE_LINE_H, LINE_H, Box, Layout, Route, edge_text_width, label_point
 
 FONT = "Helvetica, Arial, sans-serif"
 INK = "#232F3E"
@@ -109,11 +109,16 @@ GLYPHS: Dict[str, Callable[[], Tuple[int, int, str]]] = {
         '<path d="M14 34 a10 10 0 0 1 -1 -20 a13 13 0 0 1 24 -6 a10 10 0 0 1 15 6 '
         'a10 10 0 0 1 -2 20z" fill="#C9CED6" stroke="#8A929C" stroke-width="1.5"/>'),
 }
+GLYPHS["proxy"] = GLYPHS["ingress"] = GLYPHS["load-balancer"]
 CORNER_TILES = {"iam": ("IAM", "#DD344C"), "bedrock": ("AI", "#01A88D")}
 BOXED = {"segment": ("#DAE8FC", "#6C8EBF"), "device": ("#F5F5F5", "#666666"),
          "org-policy": ("#FDF0F6", "#E7157B"),
          "bedrock-model": ("#E6F6F3", "#01A88D"),
+         "container-network": ("#DAE8FC", "#6C8EBF"),
+         "workload": ("#FFFFFF", "#326CE5"), "database": ("#EEF3FD", "#326CE5"),
+         "missing": ("#FDECEA", "#C0392B"), "upstream": ("#F2F3F3", "#8A929C"),
          "generic": ("#F5F5F5", "#666666")}
+DASHED_BOXES = ("missing", "upstream")
 
 
 def _service_tile(topo: Topology, nid: str) -> Tuple[int, int, str]:
@@ -128,9 +133,15 @@ def _glyph(box: Box, topo: Topology) -> str:
         return f'<g transform="translate({x} {y}) scale({w / vw:.4g} {h / vh:.4g})">{body}</g>'
     if box.vclass in BOXED or box.vclass not in GLYPHS:
         fill, stroke = BOXED.get(box.vclass, BOXED["generic"])
-        rx = 16 if box.vclass == "segment" else 6
+        rx = 16 if box.vclass in ("segment", "container-network") else 6
+        dash = ' stroke-dasharray="5 3"' if box.vclass in DASHED_BOXES else ""
+        if box.vclass == "database":     # a cylinder: the lid sits inside the box
+            lid = 6
+            return (f'<path d="M{x} {y + lid} a{w / 2:g} {lid} 0 0 1 {w} 0 v{h - 2 * lid} '
+                    f'a{w / 2:g} {lid} 0 0 1 {-w} 0z M{x} {y + lid} a{w / 2:g} {lid} 0 0 0 {w} 0" '
+                    f'fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>')
         return (f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" fill="{fill}" '
-                f'stroke="{stroke}" stroke-width="1.5"/>')
+                f'stroke="{stroke}" stroke-width="1.5"{dash}/>')
     vw, vh, body = GLYPHS[box.vclass]()
     return (f'<g transform="translate({x} {y}) scale({w / vw:.4g} {h / vh:.4g})">{body}</g>')
 
@@ -177,7 +188,8 @@ def _leaf(box: Box, topo: Topology) -> str:
     opacity = ' opacity="0.7"' if topo.nodes[box.id].attrs.get("external") else ""
     if box.vclass != "aws-resource" and (box.vclass in BOXED or box.vclass not in GLYPHS):
         n = len(box.lines)
-        text = _text_lines(box.lines, x + w / 2, y + h / 2 - (n - 1) * LINE_H / 2 + 4, True)
+        down = 8 if box.vclass == "database" else 4
+        text = _text_lines(box.lines, x + w / 2, y + h / 2 - (n - 1) * LINE_H / 2 + down, True)
     else:
         text = _text_lines(box.lines, x + w / 2, y + h + 15, True, halo=True)
     return (f'<g class="node {esc(box.vclass)}" data-id="{esc(box.id)}"{opacity}>'
@@ -210,13 +222,9 @@ def _label_box(lines: List[str], cx: float, cy: float, size: int) -> str:
 
 def _edge_labels(route: Route) -> str:
     middle, at_source, at_target = labels.link_labels(route.link)
-    pts = route.points
     out = []
     if middle:
-        if route.waypoint is not None:
-            mx, my = route.waypoint
-        else:
-            mx, my = (pts[0][0] + pts[-1][0]) / 2, (pts[0][1] + pts[-1][1]) / 2
+        mx, my, _ = label_point(route)
         out.append(_label_box(middle, mx, my, 10))
     if at_source:
         out.append(_label_box([at_source], *route.source_label, 9))

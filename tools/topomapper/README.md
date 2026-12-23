@@ -1,9 +1,10 @@
-# topomapper: network and AWS topology, gathered and drawn automatically
+# topomapper: network, AWS and container topology, gathered and drawn automatically
 
-`topomapper` builds topology diagrams from the network itself instead of from someone's memory. It collects from three kinds of source:
+`topomapper` builds topology diagrams from the network itself instead of from someone's memory. It collects from four kinds of source:
 
 - **AWS:** read-only API calls across accounts and regions, including the AWS Organization itself (OUs, accounts, SCPs and other policies), collected from the management account, and with flags the Bedrock models each account can use, its custom IAM roles and users, EKS clusters, or every resource in the account.
 - **Network devices:** an SSH crawl that follows CDP/LLDP neighbours.
+- **Containers:** Podman or Docker on this machine or over SSH, a Kubernetes cluster, or just the design: compose files, manifests, kustomizations and Helm charts.
 - **Files you already have:** saved `show` output and config backups, from RANCID, Oxidized or a folder of captures.
 
 It links on-prem devices to their AWS VPN and Direct Connect edges, then draws the result as **draw.io** (with the official AWS and Cisco icons), **SVG**, **Mermaid** or **Graphviz DOT**.
@@ -13,11 +14,12 @@ It links on-prem devices to their AWS VPN and Direct Connect edges, then draws t
 <sub>Drawn by `topomapper render` from the test fixtures (mocked AWS plus made-up device output).</sub>
 
 ```
-collect ─┬─ aws      boto3, read-only                       ┐
-         ├─ aws-org  OUs, accounts, policies                │
-         ├─ files    saved "show" output / config backups   ├─▶ topology JSON ─▶ merge ─▶ filter ─▶ render
-         ├─ devices  SSH crawl over CDP/LLDP, read-only     │                     diff (drift between snapshots)
-         └─ scan     nmap host and port discovery           ┘
+collect ─┬─ aws         boto3, read-only                       ┐
+         ├─ aws-org     OUs, accounts, policies                │
+         ├─ files       saved "show" output / config backups   ├─▶ topology JSON ─▶ merge ─▶ filter ─▶ render
+         ├─ devices     SSH crawl over CDP/LLDP, read-only     │                     diff (drift between snapshots)
+         ├─ scan        nmap host and port discovery           │
+         └─ containers  Podman, Docker, compose, Kubernetes    ┘
 ```
 
 Every stage reads and writes the same JSON, so stages chain through files or pipes. The JSON is sorted with stable IDs, so snapshots can be committed to git and compared.
@@ -25,17 +27,18 @@ Every stage reads and writes the same JSON, so stages chain through files or pip
 ## Install
 
 ```sh
-pip install './tools/topomapper[all]'    # AWS + SSH crawling
-pip install ./tools/topomapper           # files, merge, diff, filter, render: no dependencies
+pip install './tools/topomapper[all]'    # AWS + SSH crawling + YAML designs
+pip install ./tools/topomapper           # running containers, files, merge, diff, filter, render: no dependencies
 ```
 
 Install it from this repository as shown. **`pip install topomapper` from PyPI won't work** (it isn't published there), and **`pip install topomap` installs someone else's project**: this tool was called `topomap` until that clash was found, and was renamed. Old snapshots (schema `topomap/1`) still load, `topomapper collect <source>` still works, and the `TOPOMAP_USERNAME`/`TOPOMAP_PASSWORD` variables are still read when the new `TOPOMAPPER_*` ones aren't set.
 
 | Extra | Adds | Needs |
 | --- | --- | --- |
-| *(none)* | `topomapper files`, `merge`, `diff`, `filter`, `render` (all formats) | Python 3.9+ standard library |
+| *(none)* | `topomapper files`, `containers` (Podman, Docker, a live cluster, JSON), `merge`, `diff`, `filter`, `render` (all formats) | Python 3.9+ standard library |
 | `aws` | `topomapper aws` | `boto3` |
 | `devices` | `topomapper devices` | `netmiko` |
+| `containers` | `topomapper containers` on YAML: compose files, manifests, Helm charts | `PyYAML` |
 
 ## Quick start
 
@@ -45,6 +48,8 @@ One command collects and draws; the extension of `-o` says what to write:
 topomapper aws --profile prod -o aws.drawio                       # an AWS account, drawn
 topomapper aws-org --profile management -o org.svg                # the organization chart
 topomapper files ~/rancid/configs ~/captures -o net.drawio        # on-prem, from saved output
+topomapper containers admin@docker1.example.net -o docker1.svg    # what runs on a container host
+topomapper containers ./my-project --view traffic -o design.svg   # a design that isn't running yet
 ```
 
 To combine sources, keep each one's topology (`.json`) and merge them. Accounts land in their OUs, and on-prem devices are linked to their AWS customer gateways and DX VIFs:
@@ -69,6 +74,7 @@ topomapper diff last-month.json all.json                                 # later
 | [`files`](#topomapper-files) | Collect from saved `show` output and config backups, without touching devices |
 | [`devices`](#topomapper-devices) | Crawl network devices over SSH, following CDP/LLDP neighbours |
 | [`scan`](#topomapper-scan) | Discover hosts and open ports on a local network with nmap |
+| [`containers`](#topomapper-containers) | Map containers from Podman, Docker, compose files or Kubernetes |
 | [`merge`](#topomapper-merge) | Combine topologies, and link on-prem devices to their AWS edges |
 | [`filter`](#topomapper-filter) | Cut a topology down to what you want to draw |
 | [`render`](#topomapper-render) | Draw a topology saved earlier |
@@ -241,6 +247,48 @@ topomapper render topomapper-out/lan.json -o topomapper-out/lan.svg
 - **Offline:** `--from-xml FILE` (repeatable) redraws saved `nmap -oX` output without scanning.
 - Needs the `nmap` program (`brew install nmap`, `apt install nmap`, `pacman -S nmap`), not a Python package.
 
+### Containers (`topomapper containers`)
+
+Draws a container architecture from whatever describes it. You name the source, and topomapper works out what it is:
+
+| SOURCE | What is read |
+| --- | --- |
+| *(nothing)* or `local` | The Podman or Docker on this machine |
+| `user@host[:port]`, `ssh://host` | The Podman or Docker there, over SSH. Nothing is installed on it; it needs `sh` and a login that works without a password prompt. |
+| `k8s`, `k8s:CONTEXT` | A Kubernetes cluster, through `kubectl` |
+| a file, or `-` for stdin | A compose file, Kubernetes manifests, or saved `podman`/`docker inspect` output |
+| a folder | Every compose project, manifest, kustomization and Helm chart under it |
+
+```sh
+topomapper containers -o here.svg                                              # this machine
+topomapper containers admin@edge.example.net admin@nas.example.net -o lab.json -o lab.drawio
+topomapper containers k8s:staging -n shop -o shop.svg
+topomapper containers ./deploy --view dependencies -o deploy.svg
+docker compose config --format json | topomapper containers - -o app.svg       # no PyYAML needed
+```
+
+**One diagram can't show everything, so there are views.** The JSON always holds all of it, so you can collect once and `render --view` as often as you like.
+
+| `--view` | Shows |
+| --- | --- |
+| `networks` | Hosts, projects (or namespaces) and the networks that join them. The default for engines and compose files. |
+| `traffic` | How requests get in: which ports are open to the network, a tailnet or the internet, and which reverse proxy sends which hostname to which container. The default for Kubernetes. |
+| `dependencies` | What needs what: compose `depends_on`, shared network namespaces and, with `--env-links`, environment variables that name another workload. |
+| `all` | Every node and link at once, for small estates. |
+
+- **Reverse proxies:** routes are read from nginx (also Nginx Proxy Manager and SWAG), Caddy, Traefik and cloudflared, from their configuration files or from labels on the containers. On Kubernetes they come from Ingress and HTTPRoute.
+- **Broken routes are pointed out.** A route to a container that doesn't exist, to a port on the host where nothing listens, or to a container the proxy shares no network with is drawn in red or labelled, and reported as a warning.
+- **Several hosts in one run** are linked: a proxy on one that sends to a published port on another is drawn going to that container.
+- **Compose files:** `compose.override.yaml`, `.env`, `include`, `extends`, external networks and `${VAR:-default}` are followed. Files you name side by side are merged, as with `compose -f a -f b`.
+- **Kubernetes:** anything with a pod template is a workload, custom kinds such as Argo Rollouts included. Services are folded into the workloads they select.
+
+**What it reads, and what it doesn't:**
+
+- **Read-only.** On an engine it runs only `ps`, `inspect`, `network inspect` and `pod ps`, looks up the host's addresses, listening ports and `tailscale serve` status, and reads proxy configuration with `find` and `cat` through `exec`. `--no-proxy-config` skips that last part. On a cluster it runs only `kubectl get`.
+- **Environment variables stay on the host** unless you add `--env-links`. Then they are read, but only the names of the workloads they point to are kept. Most labels are never read, and Kubernetes Secrets and ConfigMaps are never requested.
+- **Folders with charts or kustomizations** run `helm template` and `kubectl kustomize`, which only print. A kustomization with remote bases downloads them, so don't point it at a folder you don't trust.
+- **The result describes your estate:** hostnames, images, open ports, paths. See [Sharing and committing output safely](#sharing-and-committing-output-safely).
+
 ## Combining, trimming and comparing
 
 - **`merge`** unions topologies, then stitches each on-prem device to:
@@ -261,6 +309,7 @@ topomapper render topomapper-out/lan.json -o topomapper-out/lan.svg
 
 - **Layout:** read top to bottom: internet, then edge gateways and firewalls, then routers, core switches, access switches and endpoints.
 - **Output is deterministic:** the same input gives byte-identical output.
+- **Containers:** `--view` picks what to show (see [Containers](#containers-topomapper-containers)). A view brings its own title and direction, which `--title` and `--direction` override.
 - **Options:** `--direction LR` reads left to right, `--title` adds a title, and `--no-link-labels` drops port and subnet labels.
 
 ### Sharing and committing output safely
@@ -275,7 +324,7 @@ topomapper anonymize topomapper-out/all.json -o sample.json
 topomapper render sample.json -o sample.svg
 ```
 
-  It replaces account, organization, OU and resource IDs (same prefix and length), names and tag values (`account-1`, `ou-2`), VRF names, IAM paths, descriptions, serial numbers, source file names, e-mail addresses and MAC addresses, and moves public ASNs into the documentation range (64496 and up). The same real value always gets the same fake, and parent/child structure is kept. Nothing maps back, because no table or key is written. If any original ID is still in the output, there's a warning.
+  It replaces account, organization, OU and resource IDs (same prefix and length), container hosts, projects, images, hostnames and paths, names and tag values (`account-1`, `ou-2`), VRF names, IAM paths, descriptions, serial numbers, source file names, e-mail addresses and MAC addresses, and moves public ASNs into the documentation range (64496 and up). The same real value always gets the same fake, and parent/child structure is kept. Nothing maps back, because no table or key is written. If any original ID is still in the output, there's a warning.
   - **Structure is never renamed.** Kinds, attribute keys, vocabulary values (`connectivity: public`, `state`, `region`), ID prefixes (`aws:vpc:`), ARN partitions and region names are left alone, so a VPC called `transit` doesn't rename `transit-gateway`. A tag value that is a common word (`prod`, `public`, `aws`) or a number is only replaced where it is the whole value; one that is an ID or an address gets that ID's or address's fake.
   - **Run metadata:** `meta` keeps only counts, account and OU IDs, regions and timestamps. The original run's warnings quote file paths, hostnames and error text, so they are dropped and counted in `warnings_removed`; seeds and filter arguments are dropped too.
   - **Addresses:** `--ips ipredact` (the default) runs the addresses through [`tools/ip-redactor`](../ip-redactor), keeping subnets and containment true. Install it first (`pip install ./tools/ip-redactor`); without it, the command stops with that instruction. `--ips public` needs nothing: it moves only public addresses into the documentation ranges and leaves private ones as they are. `--ips keep` leaves all of them. `--ip-key-file` gives the same addresses on every run.
@@ -291,12 +340,12 @@ Every command prints this with `topomapper COMMAND --help`. Flags marked *repeat
 
 ### Options shared by every command that makes a topology
 
-`aws`, `aws-org`, `files`, `devices`, `scan`, `merge`, `filter` and `anonymize` all take these:
+`aws`, `aws-org`, `files`, `devices`, `scan`, `containers`, `merge`, `filter` and `anonymize` all take these:
 
 | Flag | What it does |
 | --- | --- |
 | `-o, --output FILE` | Where to write, chosen by extension: `.json` writes the topology; `.drawio`, `.svg`, `.mmd`/`.mermaid` or `.dot`/`.gv` draws it. Repeatable, to write several at once. Default: the topology JSON on stdout. Any other extension is refused before anything runs. |
-| `--direction {TB,LR}` | Diagram reading order: top-to-bottom (default) or left-to-right. |
+| `--direction {TB,LR}` | Diagram reading order: top-to-bottom or left-to-right. Default: top-to-bottom, except for the containers `traffic` view. |
 | `--title TITLE` | Title drawn above the diagram. |
 | `--no-link-labels` | Leave ports, subnets and VPN/VIF IDs off the links. |
 
@@ -416,6 +465,26 @@ topomapper scan --from-xml FILE [TARGET ...] [-o FILE]
 | `--nmap PATH` | nmap program to run (default: `nmap`). |
 | `--save-xml DIR` | Also save nmap's XML output to DIR (mode 0600), for `--from-xml`. |
 
+### `topomapper containers`
+
+Map containers from Podman, Docker, compose files or Kubernetes: what runs, its networks, and how traffic reaches it. Details: [Containers](#containers-topomapper-containers).
+
+```
+topomapper containers [SOURCE ...] [--view {auto,networks,traffic,dependencies,all}] [--name NAME] [-n NS]
+                   [--engine ENGINE] [--env-links] [--no-proxy-config] [--timeout SECONDS] [-o FILE]
+```
+
+| Flag | What it does |
+| --- | --- |
+| `SOURCE` | `user@host` or `ssh://HOST`, `k8s` or `k8s:CONTEXT`, a file, a folder, or `-` for stdin. Default: the engine on this machine. |
+| `--view {auto,networks,traffic,dependencies,all}` | What a diagram shows. Default: `networks` for engines and compose files, `traffic` for Kubernetes. The JSON always has everything. |
+| `--name NAME` | What to call the host or cluster. One source only. |
+| `--engine {auto,podman,docker,sudo podman,sudo docker}` | Container engine to use. Default: whichever of podman and docker works. |
+| `-n, --namespace NS` | Only this Kubernetes namespace. Repeatable. |
+| `--env-links` | Also read environment variables, to link workloads whose variables name another one (`DB_HOST=db`). Only the names found are kept. |
+| `--no-proxy-config` | Don't read reverse proxy configuration inside running containers. |
+| `--timeout SECONDS` | Give up on a host after this long (default: 120). |
+
 ### `topomapper merge`
 
 Combine topologies into one, then link on-prem devices to their AWS VPN and Direct Connect edges by address. Details: [Combining](#combining-trimming-and-comparing).
@@ -458,7 +527,7 @@ topomapper filter [INPUT] [--kind KIND] [--exclude-kind KIND] [--collapse KIND] 
 Draw a topology saved earlier. Commands that make a topology can draw directly with `-o`, so this is for JSON you already have. Details: [Drawing](#drawing-render).
 
 ```
-topomapper render INPUT [-o FILE] [-f FORMAT] [--direction {TB,LR}] [--title TITLE] [--no-link-labels]
+topomapper render INPUT [-o FILE] [-f FORMAT] [--view VIEW] [--direction {TB,LR}] [--title TITLE] [--no-link-labels]
 ```
 
 | Flag | What it does |
@@ -466,7 +535,8 @@ topomapper render INPUT [-o FILE] [-f FORMAT] [--direction {TB,LR}] [--title TIT
 | `INPUT` | Topology JSON file, or `-` for stdin. |
 | `-o, --output FILE` | Where to write the diagram (default: stdout). |
 | `-f, --format {drawio,svg,mermaid,dot}` | Output format. Default: from the `-o` extension, else draw.io. |
-| `--direction {TB,LR}` | Top-to-bottom (default) or left-to-right reading order. |
+| `--view {auto,networks,traffic,dependencies,all}` | For topologies with containers: what to show. See [Containers](#containers-topomapper-containers). Default: `auto`, which draws everything when other things are in the picture too. |
+| `--direction {TB,LR}` | Top-to-bottom or left-to-right reading order. Default: top-to-bottom, or what suits the view. |
 | `--title TITLE` | Title drawn above the diagram. |
 | `--no-link-labels` | Leave ports, subnets and VPN/VIF IDs off the links. |
 
@@ -503,7 +573,7 @@ topomapper anonymize [INPUT] [--ips {ipredact,public,keep}] [--ip-key-file FILE]
 
 ## Limits
 
-- **Lines are straight.** In dense areas they can cross icons and other containers, and port labels can overlap. Tidy up in draw.io if it matters.
+- **Lines are straight,** except in the container views, which route them around other boxes. In dense areas they can cross icons and other containers, and port labels can overlap. Tidy up in draw.io if it matters.
 - **Junos crawling:** Junos has no `show lldp neighbors detail` for all interfaces, so the crawler can't follow Junos neighbours by address. They are still drawn.
 - **Not parsed yet:** CDP/LLDP summary tables on Cisco and Arista (only the `detail` forms), Junos `groups`/`apply-groups`, and SNMP.
 - **AWS resources not collected:** DX LAGs, TGW Connect peers and Cloud WAN; load balancers, security groups and everything else only with `--all-resources`. From Organizations: policy contents (only names and attachments), and SCP effects on accounts.
@@ -511,6 +581,8 @@ topomapper anonymize [INPUT] [--ips {ipredact,public,keep}] [--ip-key-file FILE]
 - **Trust links are drawn at collection time,** between accounts collected in the same run. Merging snapshots from separate runs doesn't add links between them. A role that trusts an account outside the run keeps it in `trusted_accounts` but gets no link.
 - **IAM scope:** policy documents, permission analysis and credentials are never read, so "admin" means the AdministratorAccess managed policy is attached, not that the effective permissions were computed.
 - **`--all-resources` is tested with stubbed Config, Resource Explorer and Cloud Control answers** (the emulator has none of them), not yet against a real account. Please report resources that land in the wrong place.
+- **Containers, tested live only on Podman.** Docker, a live Kubernetes cluster, and Traefik, Caddy and cloudflared running for real have only been tested with made-up data. Please report anything that looks wrong.
+- **Containers, not covered:** HAProxy and other proxies, Traefik's TOML files, routes a proxy gets from an API or a database, Quadlet units, Docker Swarm services and Amazon ECS. Network policies and firewalls aren't read, so "published" means the port is open on the host, not that every client can reach it.
 - **Untested against real equipment:** the device parsers were written from known output formats and tested against made-up captures, not real devices. Please report output that doesn't parse.
 
 ## Development

@@ -1,12 +1,13 @@
 # topomapper design
 
-`topomapper` gathers topology automatically from AWS and from network devices, merges the pieces, and draws them.
+`topomapper` gathers topology automatically from AWS, network devices and container platforms, merges the pieces, and draws them.
 
 ```
-collect ─┬─ aws      boto3, read-only API calls            ┐
-         ├─ aws-org  the AWS Organization: OUs, accounts   │
-         ├─ files    saved "show" output, config backups   ├─▶ topomap/1 JSON ─▶ merge ─▶ filter ─▶ render
-         └─ devices  SSH crawl over CDP/LLDP, read-only    ┘                   diff (drift between snapshots)
+collect ─┬─ aws         boto3, read-only API calls            ┐
+         ├─ aws-org     the AWS Organization: OUs, accounts   │
+         ├─ files       saved "show" output, config backups   ├─▶ topomap/1 JSON ─▶ merge ─▶ filter ─▶ render
+         ├─ devices     SSH crawl over CDP/LLDP, read-only    │                   diff (drift between snapshots)
+         └─ containers  Podman, Docker, compose, Kubernetes   ┘
 ```
 
 Every stage reads and writes the same JSON graph (`topomapper/model.py`), so stages compose with files or pipes, and snapshots can be committed and diffed.
@@ -15,11 +16,12 @@ Every stage reads and writes the same JSON graph (`topomapper/model.py`), so sta
 
 - **Python 3.9+.** Use `from __future__ import annotations` and `typing.Optional`/`List`/`Dict`. Don't use `X | None` outside annotations.
 - **Optional dependencies:** the core (model, facts, parsers, files collector, merge/diff/filter, every renderer) is **standard library only**.
-  - `boto3` is needed only by `collectors/aws.py`, and `netmiko` only by `collectors/devices.py`.
+  - `boto3` is needed only by `collectors/aws.py`, and `netmiko` only by `collectors/devices.py`. PyYAML is needed only by `containers/yamlish.py`, which reads JSON without it.
   - Import them inside functions, never at module top level, and raise a `RuntimeError` naming the extra to install (`pip install 'topomapper[aws]'`) if one is missing.
 - **Read-only, always.**
   - The AWS collector wraps every client so only `Describe*`, `List*`, `Get*` and `Search*` calls can run. The one exception is STS `AssumeRole`, allowed only on the client that fetches credentials for other accounts.
   - The crawler only runs commands from `parsers.COMMANDS`, and refuses anything else. netmiko's own session setup (`terminal length 0`) and, when autodetecting the platform, its probe commands still reach the device. Give `--platform` to avoid the probes.
+  - The containers collector sends each engine one fixed script: `ps`, `inspect`, `network inspect`, `pod ps`, the host's addresses and listening ports, and `find` and `cat` of proxy configuration through `exec`. The `inspect` template names the fields it wants, so environment variables (without `--env-links`) and other labels never leave the host. `kubectl` is only ever asked to `get`, and never for Secrets or ConfigMaps.
 - **Partial failure is normal.** An unreachable device, an `AccessDenied` region or an unparseable file is recorded with `Topology.warn()`, and collection carries on. In the AWS collector each service in each region is guarded, so even an unexpected exception skips only that service. Only bad arguments are fatal.
 - **No real data in the repo,** including in tests and fixtures.
   - Use documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`) or RFC 1918 space.
@@ -65,6 +67,12 @@ Both collectors describe themselves in `meta` the same way: `collector`, `collec
 | site | `net:site:<lower-case name>` |
 | device | `net:device:<normalize_hostname(name)>`; use `facts.device_id()`. A MAC address (an LLDP neighbour with no system name) is written `00:1b:2c:3d:4e:5f`, and such a neighbour takes the ID of the collected device that owns its management address, when exactly one does |
 | segment | `net:segment:<cidr>` |
+| container-host | `ctr:host:<name>` (a machine, a cluster, or the folder a design came from) |
+| container-group | `ctr:group:<host>:<compose project, pod or namespace>` |
+| workload | `ctr:workload:<host>:<group>/<name>`: the compose service, or the container's own name. On Kubernetes the name is `<kind>/<name>`. A route's target that doesn't exist is `ctr:workload:<host>:missing/<target>`. |
+| ingress | `ctr:ingress:<host>:<namespace>/<name>` |
+| container-network | `ctr:network:<host>:<name>` |
+| whoever reaches a published port | `ext:external:clients`, `ext:external:tailnet`, `ext:external:internet` |
 | external | `ext:external:<what>`, e.g. `ext:external:internet` |
 
 Link IDs come from `model.link_id()`, which `Topology.add_link()` calls for you. Undirected links are stored with `source < target`, and their ports are swapped to match. Stitch links leave the device port out of the ID (`stitch|<aws end>|<device>|<address or "manual">`), so renaming an interface doesn't show up as a change in `diff`.
@@ -78,6 +86,8 @@ Link IDs come from `model.link_id()`, which `Topology.add_link()` calls for you.
   - With `--all-resources`, a resource sits in its subnet when AWS Config relates it to exactly one, in its VPC when it spans several subnets or names only a VPC, and otherwise in an `aws-service` box in its region (or in the account, for global services).
   - IAM roles and users are global, so they sit in one `iam` box per account, which the renderers draw in the account's top-right corner. A Bedrock group sits in its region, with its models inside it. An EKS cluster sits in its VPC, or in the region when that VPC wasn't collected.
 - **Network:** `site > device` when the site is known. Otherwise devices sit at the top level. Segments sit at the top level.
+
+- **Containers:** `container-host > container-group > workload | ingress`. A workload in no project sits in its host, and networks always do, because projects can share them.
 
 ## Node attributes (by kind)
 
@@ -114,6 +124,11 @@ Every attribute is optional, but renderers, merge and stitching rely on these na
 | aws-service | `service` (the ARN's service name), `region` (or `global`), `resources` (how many it holds) |
 | aws-resource | `arn`, `resource_type` (CloudFormation's name when Config or Cloud Control gave one, else Resource Explorer's, such as `sqs:queue`), `resource_id` (Config's ID, which relationships refer to), `service`, `name`, `region`, `account_id`, `found_by` (`config`, `resource-explorer`, `cloud-control`, `tagging`), `relationships` (Config's, list of `{"relation", "type", "id"}`), `vpc_id`, `subnet_ids` (from Cloud Control), `tags`; a summary has `summarized` (how many it stands for) instead of the ARN |
 | eks-cluster | `cluster_name`, `arn`, `version`, `status`, `platform_version`, `created`, `role_arn`, `endpoint_public_access`, `endpoint_private_access`, `public_access_cidrs`, `subnet_ids`, `security_group_ids`, `oidc_issuer`, `logging_enabled`, `secrets_encrypted`, `vpc_id`, `account_id`, `region`, `nodegroups` (list of `{"name", "status", "instance_types", "capacity_type", "ami_type", "version", "desired", "min", "max"}`), `fargate_profiles`, `addons`, `tags` |
+| container-host | `type` (`engine`, `compose`, `cluster`), `engine`, `engine_version`, `addresses` |
+| container-network | `subnets`, `driver`, `internal` (no way out), `unused` (no members) |
+| workload, ingress | `workload_type`, `image`, `status`, `health`, `replicas` (when not 1), `ready`, `containers` (names, when they differ from the workload's), `networks`, `network_mode`, `proxy` (which kind of reverse proxy it is), `ports` (list of `{"host_port", "port", "protocol", "host_ip", "audience", "front_port"}`; `audience` is `host`, `network`, `tailnet` or `internet`), `mounts`, `privileged`, `engine_socket` (can control the engine), `services`, `sidecar_images`, `schedule`, `profiles`, `built_from`, `ingress_class`, `scheme`; on a target that doesn't exist, `missing` and `problem` |
+
+Containers of one compose service are one workload with `replicas`. So are a Kubernetes controller's pods.
 
 Labels should be what a person calls the thing: the Name tag if present (`prod-vpc (vpc-0abc)`), otherwise the ID or hostname.
 
@@ -134,6 +149,10 @@ Labels should be what a person calls the thing: the Name tag if present (`prod-v
 | `policy-attachment` | org-policy → org-root / ou / account (directed) | `type` |
 | `related` | aws-resource → any node (directed), keyed by the relation | `relation`: an AWS Config relationship such as `Is associated with Role`. Only with `--include relationships`; ones that placed the resource, and the reverse `Contains …` ones, aren't drawn. |
 | `iam-trust` | account / iam-role / iam-user → iam-role (directed) | `principal` (`root`, `role`, `user`): the role's trust policy lets that principal assume it. Only drawn when the trusted account was collected too. |
+| `network-member` | workload ↔ container-network | `addresses` |
+| `publish` | external → workload / ingress (directed) | `ports` |
+| `route` | workload / ingress → workload / external (directed) | `hosts` (hostname and path), `ports`, `via` (the Kubernetes Service), `problem` |
+| `depends-on` | workload → workload (directed) | `evidence` (`compose`, `environment`, `shares its network`) |
 | `stitch` | device ↔ customer-gateway / dx-connection | `rule` (`cgw-ip`, `dx-vif`, `manual`), `address`, the device-side port |
 
 A DX gateway attached to a transit gateway appears twice: as a `tgw-attachment` (from the TGW's side) and a `dxgw-association` (from the DX side). Both are kept, because each carries its own state.
@@ -157,6 +176,17 @@ A peer that wasn't collected (a VPC in another account, a TGW peer in another re
 - **SVG:** built in, using the same layout engine. It does not need Graphviz.
 - **Mermaid and DOT:** text, with subgraphs or clusters for containers.
 
+- **Views:** a topology with containers is too much for one picture, so `render/views.py` turns it into a smaller one (`networks`, `traffic` or `dependencies`) that any renderer draws. Views only ever run at drawing time; the JSON keeps everything. Lines that leave one box for another cut across what is in between, so a view only boxes things whose lines stay inside, and otherwise writes the box's name on each workload.
+- **Flow layout:** a group linked only by `styles.FLOW_KINDS` is laid out along its links, in layers. A link that passes a layer gets a lane through it, and links only slant in the gaps between layers, so none crosses a box it doesn't belong to. `tests/test_containers.py` checks that on random designs.
+
+## Containers
+
+Every source is parsed into the same `containers.estate.Estate` (a host with its workloads, networks and proxy routes), and `assemble()` turns all of a run's estates into one topology. References are resolved there and not in the parsers, because a proxy on one host can send to a container on another.
+
+A route's target is looked up the way the proxy would: a name or alias on a shared network, a container's address, then a published port on one of the hosts. If a host's listening ports are known and nothing listens on the port, or a name matches nothing, the target is drawn as `missing`. If they aren't known, the target is only "another machine" or "on the host", never called broken.
+
+To support another proxy, add its image, configuration folder and parser to `containers/proxies.py`. To support another platform, write a parser that fills an `Estate`.
+
 ## Modules
 
 | Area | Files |
@@ -167,6 +197,7 @@ A peer that wasn't collected (a VPC in another account, a TGW peer in another re
 | Parsers and offline collection | `parsers/*`, `collectors/files.py` |
 | Live crawler | `collectors/devices.py` |
 | nmap scanner | `collectors/scan.py` (runs the `nmap` program; no Python dependency) |
+| Containers | `collectors/containers.py` (works out what a source is), `containers/*`: `estate.py` (shared model, route resolution), `engine.py` (Podman and Docker), `compose.py`, `kube.py`, `proxies.py`, `yamlish.py` |
 | Merge, diff, filter | `merge.py`, `diff.py`, `filter.py` |
 | Layout and renderers | `render/*` |
 

@@ -41,6 +41,7 @@ COLLECTORS = {
     "files": "topomapper.collectors.files",
     "devices": "topomapper.collectors.devices",
     "scan": "topomapper.collectors.scan",
+    "containers": "topomapper.collectors.containers",
 }
 COMMANDS = {
     "merge": "topomapper.merge",
@@ -71,8 +72,9 @@ def _add_module(subparsers, name: str, module_path: str, **kwargs) -> None:
                        help="where to write: .json for the topology, or .drawio, .svg, .mmd or "
                             ".dot to draw it; repeatable (default: topology JSON on stdout)")
         drawing = p.add_argument_group("drawing (when -o names a diagram)")
-        drawing.add_argument("--direction", choices=("TB", "LR"), default="TB",
-                             help="top-to-bottom (default) or left-to-right reading order")
+        drawing.add_argument("--direction", choices=("TB", "LR"),
+                             help="top-to-bottom or left-to-right reading order (default: top to "
+                                  "bottom, or what suits the view)")
         drawing.add_argument("--title", default="", help="title drawn above the diagram")
         drawing.add_argument("--no-link-labels", action="store_true",
                              help="leave ports, subnets and VPN/VIF IDs off the links")
@@ -116,7 +118,9 @@ def write_topology(topo: Topology, path: str, private: bool = True) -> None:
 
 def write_outputs(topo: Topology, args: argparse.Namespace, private: bool = True) -> None:
     """Each `-o`: the topology as JSON, or drawn in the format its
-    extension names."""
+    extension names. Diagrams of containers show one view; the JSON always
+    holds everything."""
+    view = getattr(args, "view", None) or "auto"
     for path in args.output:
         ext = os.path.splitext(path)[1].lower()
         if path == "-" or ext == ".json":
@@ -124,7 +128,7 @@ def write_outputs(topo: Topology, args: argparse.Namespace, private: bool = True
             continue
         from .render import render
         text = render(topo, DIAGRAMS[ext], direction=args.direction, title=args.title,
-                      link_labels=not args.no_link_labels)
+                      link_labels=not args.no_link_labels, view=view)
         if private:
             write_private(path, text)
         else:

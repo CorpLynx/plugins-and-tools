@@ -20,7 +20,7 @@ from typing import Dict, List
 from ..aws_services import service_info
 from ..model import Topology
 from . import labels
-from .layout import Box, Layout, Route
+from .layout import Box, Layout, Route, label_point
 
 # -- styles copied from draw.io's sidebars --------------------------------------
 
@@ -108,6 +108,17 @@ VERTEX_STYLES: Dict[str, str] = {
     "segment": "rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;arcSize=40;",
     "device": "rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#333333;",
     "generic": "rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#333333;",
+    # containers
+    "container-network": "rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;arcSize=40;",
+    "proxy": _CISCO_SQUARE + "rect;prIcon=load_balancer;" + _CISCO_COLORS,
+    "ingress": _CISCO_SQUARE + "rect;prIcon=load_balancer;" + _CISCO_COLORS,
+    "workload": "rounded=1;whiteSpace=wrap;html=1;arcSize=12;fillColor=#FFFFFF;strokeColor=#326CE5;fontColor=#232F3E;",
+    "database": ("shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=6;"
+                 "fillColor=#EEF3FD;strokeColor=#326CE5;fontColor=#232F3E;"),
+    "missing": ("rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#FDECEA;strokeColor=#C0392B;"
+                "fontColor=#232F3E;"),
+    "upstream": ("rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#F2F3F3;strokeColor=#8A929C;"
+                 "fontColor=#232F3E;"),
 }
 
 CONTAINER_STYLES: Dict[str, str] = {
@@ -148,6 +159,16 @@ CONTAINER_STYLES: Dict[str, str] = {
     "aws-service": ("fillColor=none;strokeColor=#7D8998;dashed=1;verticalAlign=top;fontStyle=1;"
                     "fontColor=#232F3E;whiteSpace=wrap;html=1;align=left;spacingLeft=46;"
                     + _PLAIN_GROUP_TAIL),
+    "container-host": ("fillColor=none;strokeColor=#326CE5;dashed=0;verticalAlign=top;fontStyle=1;"
+                       "fontColor=#2456B8;whiteSpace=wrap;html=1;align=left;spacingLeft=10;"
+                       + _PLAIN_GROUP_TAIL),
+    # No fill: links are stacked under boxes, so it would hide those inside.
+    "container-group": ("fillColor=none;strokeColor=#7D8998;dashed=0;verticalAlign=top;fontStyle=1;"
+                        "fontColor=#3F4E63;whiteSpace=wrap;html=1;align=left;spacingLeft=10;"
+                        + _PLAIN_GROUP_TAIL),
+    "container-zone": ("fillColor=none;strokeColor=#6C8EBF;dashed=1;verticalAlign=top;fontStyle=1;"
+                       "fontColor=#3E6296;whiteSpace=wrap;html=1;align=left;spacingLeft=10;"
+                       + _PLAIN_GROUP_TAIL),
 }
 
 _EDGE_BASE = "html=1;rounded=0;labelBackgroundColor=#FFFFFF;fontSize=10;"
@@ -166,6 +187,10 @@ EDGE_STYLES: Dict[str, str] = {
     "policy-attachment": "strokeColor=#E7157B;strokeWidth=1;dashed=1;dashPattern=4 3;",
     "iam-trust": "strokeColor=#DD344C;strokeWidth=1.5;dashed=1;dashPattern=6 3;",
     "related": "strokeColor=#879196;strokeWidth=1;dashed=1;dashPattern=3 3;",
+    "network-member": "strokeColor=#6C8EBF;strokeWidth=1.5;",
+    "route": "strokeColor=#326CE5;strokeWidth=1.5;",
+    "publish": "strokeColor=#333333;strokeWidth=1.5;",
+    "depends-on": "strokeColor=#5A6C86;strokeWidth=1.5;dashed=1;",
 }
 _END_LABEL = "edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];fontSize=9;"
 _TITLE = "text;html=1;align=left;verticalAlign=middle;fontSize=18;fontStyle=1;"
@@ -256,6 +281,11 @@ def _edge(route: Route, link_labels: bool) -> List[str]:
     link = route.link
     style = _EDGE_BASE + EDGE_STYLES.get(link.kind, "strokeColor=#666666;")
     style += "endArrow=classic;" if link.directed else "endArrow=none;"
+    for end, side in (("exit", route.source_side), ("entry", route.target_side)):
+        if side:
+            x, y, dx, dy = {"bottom": (0.5, 1, 0, side[1]), "right": (1, 0.5, side[1], 0),
+                            "left": (0, 0.5, -side[1], 0)}[side[0]]
+            style += f"{end}X={x};{end}Y={y};{end}Dx={dx};{end}Dy={dy};{end}Perimeter=0;"
     middle, at_source, at_target = labels.link_labels(link) if link_labels else ([], "", "")
     value = "<br>".join(html_text(l) for l in middle)
     eid = xml_attr(link.id)
@@ -264,6 +294,12 @@ def _edge(route: Route, link_labels: bool) -> List[str]:
         wx, wy = route.waypoint
         geometry = ('            <mxGeometry relative="1" as="geometry">\n'
                     f'              <Array as="points"><mxPoint x="{wx}" y="{wy}" /></Array>\n'
+                    '            </mxGeometry>')
+    elif route.bends:
+        at = round(2 * label_point(route)[2] - 1, 3)
+        points = "".join(f'<mxPoint x="{x}" y="{y}" />' for x, y in route.bends)
+        geometry = (f'            <mxGeometry x="{at}" relative="1" as="geometry">\n'
+                    f'              <Array as="points">{points}</Array>\n'
                     '            </mxGeometry>')
     out = [f'        <UserObject label="{xml_attr(value)}" tooltip="{xml_attr(labels.link_tooltip(link))}" '
            f'topomapper_kind="{xml_attr(link.kind)}" id="{eid}">\n'

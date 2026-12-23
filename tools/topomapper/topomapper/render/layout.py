@@ -16,6 +16,13 @@ How a container arranges its children:
   routers, then core switches, access switches, endpoints), with a few
   barycenter sweeps to reduce crossings and an isotonic-regression pass to
   centre blocks over their neighbours. Unlinked children go in a grid.
+* **Flows:** a group linked only by links with a direction of travel (a
+  proxy route, a dependency) is layered along that direction instead, so
+  every arrow points the same way. Links slant only in the gaps between
+  layers: one runs straight through its own layer, and one that passes
+  other layers gets a lane between their blocks, so none crosses a box.
+* **Container groups** with no links between them (compose projects) are
+  packed on shelves by height, since their sizes vary too much for a grid.
 * **Account:** the `iam` box (roles and users) is pinned to the top-right
   corner, with everything else arranged to its left, so IAM is always in
   the same place whatever else the account holds.
@@ -56,6 +63,10 @@ TITLE_H = 36
 PARALLEL_SPREAD = 18
 MIN_CONTAINER_W = 140
 MAX_ROW = 1200      # a layer wider than this (and than it is tall) wraps
+MAX_FLOW_COLUMN = 2000  # the same for a left-to-right flow, whose blocks are short
+LANE = 14           # between links passing side by side through a layer
+FLOW_GAP = (150, 320)   # left to right, a wide fan of links gets more room to spread
+LANE_CLEAR = 8      # how far before and after a layer a passing link straightens
 EDGE_ROW_KINDS = ("internet-gateway", "egress-only-internet-gateway", "vpn-gateway", "vpc-endpoint")
 
 Point = Tuple[int, int]
@@ -87,12 +98,18 @@ class Route:
     link: Link
     points: List[Point]
     waypoint: Optional[Point] = None
+    bends: List[Point] = field(default_factory=list)     # lanes through layers it passes
+    label_leg: int = 0               # which stretch of `points` carries the middle label
     # Where the port labels go: just past each end node's own label, as a
     # point and as a fraction of the route's length (draw.io's -1..1 scale).
     source_label: Tuple[float, float] = (0.0, 0.0)
     target_label: Tuple[float, float] = (0.0, 0.0)
     source_t: float = 0.15
     target_t: float = 0.15
+    # Which side of its icon an end is fixed to, and how far out, when the
+    # straight way would run through the text under the icon: (side, distance).
+    source_side: Optional[Tuple[str, int]] = None
+    target_side: Optional[Tuple[str, int]] = None
 
 
 @dataclass
@@ -145,6 +162,12 @@ class _Engine:
         self.header: Dict[str, int] = {}
         self._sort_keys: Dict[str, tuple] = {}
         self.uplink: Dict[str, int] = {}
+        self.lifted: Dict[str, Tuple[str, str]] = {}      # link -> the blocks it joins
+        self.unflowing: Dict[Optional[str], Set[str]] = {}  # blocks with a link that isn't a flow
+        self.lanes: Dict[Tuple[str, str], List[str]] = {}   # blocks -> ids of points in between
+        self.lanes_in: Dict[Optional[str], List[str]] = {}
+        self.lane_at: Dict[str, Point] = {}
+        self.elbows: Set[str] = set()    # blocks whose links straighten at their layer's edge
         self.block_edges = self._lift_links()
 
     # -- structure -----------------------------------------------------------
@@ -186,6 +209,9 @@ class _Engine:
                 i += 1
             lca = a[i - 1] if i else None
             out.setdefault(lca, []).append((a[i], b[i]))
+            self.lifted[link.id] = (a[i], b[i])
+            if link.kind not in styles.FLOW_KINDS:
+                self.unflowing.setdefault(lca, set()).update((a[i], b[i]))
             for inside, other in ((a, link.target), (b, link.source)):
                 for block in inside[i + 1:]:
                     self.uplink[block] = min(self.uplink.get(block, 99), self.tier(other))
@@ -286,13 +312,32 @@ class _Engine:
         if multi:
             # Unlinked edge things (a DX connection whose only link leaves
             # the region) join the top row of the main group.
-            laid = [self._layered(c, adj, edge if i == 0 else []) for i, c in enumerate(multi)]
+            laid = [self._layered(c, adj, edge if i == 0 else [], container)
+                    for i, c in enumerate(multi)]
             parts.append(self._shelf(laid))
         elif edge:
             parts.append(self._grid(edge))
         if loose:
-            parts.append(self._grid(loose))
+            grouped = any(self.vclass[n] in ("container-group", "container-zone") for n in loose)
+            parts.append(self._pack(loose) if grouped else self._grid(loose))
         return self._stack(parts, GAP)
+
+    def _pack(self, items: Sequence[str]) -> Tuple[Dict[str, Point], int, int]:
+        """Shelves of blocks, tallest first, so big and small ones don't
+        share a column."""
+        items = sorted(items, key=lambda n: (-self.size[n][1], self.sort_key(n)))
+        area = sum((self.size[n][0] + GAP) * (self.size[n][1] + GAP) for n in items)
+        limit = max(max(self.size[n][0] for n in items), int(math.sqrt(area * 1.8)))
+        pos: Dict[str, Point] = {}
+        x = y = shelf = width = 0
+        for n in items:
+            w, h = self.size[n]
+            if x and x + w > limit:
+                x, y, shelf = 0, y + shelf + GAP, 0
+            pos[n] = (x, y)
+            width = max(width, x + w)
+            x, shelf = x + w + GAP, max(shelf, h)
+        return pos, width, y + shelf
 
     def _stack(self, parts: List[Tuple[Dict[str, Point], int, int]], gap: int
                ) -> Tuple[Dict[str, Point], int, int]:
@@ -332,8 +377,77 @@ class _Engine:
         w, h = self.size[nid]
         return (h, w) if self.direction == "TB" else (w, h)
 
-    def _layered(self, comp: List[str], adj: Dict[str, Set[str]], extra_top: Sequence[str] = ()
-                 ) -> Tuple[Dict[str, Point], int, int]:
+    def _flow_layers(self, comp: List[str], container: Optional[str]) -> Optional[Dict[str, int]]:
+        """Longest-path layers along the links' direction, or None when the
+        group has any other kind of link."""
+        if self.unflowing.get(container, set()) & set(comp):
+            return None
+        succ: Dict[str, Set[str]] = {n: set() for n in comp}
+        inside = set(comp)
+        for a, b in self.block_edges.get(container, []):
+            if a in inside and b in inside and a != b:
+                succ[a].add(b)
+        has_pred = {b for bs in succ.values() for b in bs}
+        # Depth-first from the sources; a link back to a block still being
+        # visited closes a loop, and is left out of the ordering.
+        order: List[str] = []
+        state: Dict[str, int] = {}
+        ahead: Dict[str, List[str]] = {}
+        for root in sorted(comp, key=lambda n: (n in has_pred, self.sort_key(n))):
+            if root in state:
+                continue
+            state[root] = 1
+            stack = [(root, iter(sorted(succ[root], key=self.sort_key)))]
+            while stack:
+                u, todo = stack[-1]
+                v = next(todo, None)
+                if v is None:
+                    state[u] = 2
+                    order.append(u)
+                    stack.pop()
+                elif state.get(v) != 1:
+                    ahead.setdefault(u, []).append(v)
+                    if v not in state:
+                        state[v] = 1
+                        stack.append((v, iter(sorted(succ[v], key=self.sort_key))))
+        layer = {n: 0 for n in comp}
+        for u in reversed(order):
+            for v in ahead.get(u, []):
+                layer[v] = max(layer[v], layer[u] + 1)
+        for n in comp:                   # a source sits just before what it leads to
+            if n not in has_pred and ahead.get(n):
+                layer[n] = min(layer[v] for v in ahead[n]) - 1
+        return layer
+
+    def _add_lanes(self, container: Optional[str], layers: List[List[str]],
+                   adj: Dict[str, Set[str]]) -> Dict[str, Set[str]]:
+        """Give every link that passes a layer a place in it, in `layers`
+        and in the returned adjacency."""
+        layer = {n: i for i, row in enumerate(layers) for n in row}
+        out: Dict[str, Set[str]] = {n: set() for n in layer}
+        for a, b in sorted(set(self.block_edges.get(container, []))):
+            if a not in layer or b not in layer or a == b or (b, a) in self.lanes:
+                continue
+            first, last = sorted((a, b), key=lambda n: layer[n])
+            path = [first]
+            for i in range(layer[first] + 1, layer[last]):
+                lane = f"lane:{a}|{b}|{i}"
+                layers[i].append(lane)
+                out[lane] = set()
+                path.append(lane)
+            path.append(last)
+            for u, v in zip(path, path[1:]):
+                out[u].add(v)
+                out[v].add(u)
+            points = [p for lane in path[1:-1] for p in (lane + "<", lane + ">")]
+            if points:
+                self.lanes[(a, b)] = points if first == a else points[::-1]
+                self.lanes_in.setdefault(container, []).extend(points)
+        return out
+
+    def _layered(self, comp: List[str], adj: Dict[str, Set[str]], extra_top: Sequence[str] = (),
+                 container: Optional[str] = None) -> Tuple[Dict[str, Point], int, int]:
+        flow = self._flow_layers(comp, container)
         top = min(self.anchor_tier(n) for n in comp)
         layer: Dict[str, int] = {}
         queue = deque()
@@ -341,6 +455,9 @@ class _Engine:
             if self.anchor_tier(n) == top:
                 layer[n] = 0
                 queue.append(n)
+        if flow is not None:
+            layer = flow
+            queue.clear()
         # 0-1 BFS: linked containers (a site stitched to an account, two
         # peered VPCs) sit side by side rather than one below the other.
         while queue:
@@ -360,30 +477,59 @@ class _Engine:
         for n in comp:
             layers[layer[n]].append(n)
         _reduce_crossings(layers, adj, layer)
-        layers = self._wrap_layers(layers)
+        layers = self._wrap_layers(layers, flow is not None)
+        cross = {n: self._main_cross(n)[1] for n in comp}
+        if flow is not None:
+            real = set(comp)
+            adj = self._add_lanes(container, layers, adj)
+            layer = {n: i for i, row in enumerate(layers) for n in row}
+            _reduce_crossings(layers, adj, layer)
+            cross.update({n: LANE - GAP for n in layer if n not in real})
         layer = {n: i for i, row in enumerate(layers) for n in row}
 
-        cross = {n: self._main_cross(n)[1] for n in comp}
         center = _assign_cross(layers, adj, layer, cross, GAP)
-        left = min(center[n] - cross[n] / 2 for n in comp)
+        # Lanes count towards the size too, or an outer one would run through
+        # whatever is placed next to this group.
+        half = {n: (cross[n] / 2 if n in self.size else LANE) for n in center}
+        left = min(center[n] - half[n] for n in center)
 
         pos: Dict[str, Point] = {}
+        gap = LAYER_GAP[self.direction]
+        if flow is not None and self.direction == "LR":
+            spread = max(center[n] for n in comp) - min(center[n] for n in comp)
+            gap = int(min(max(spread / 5, FLOW_GAP[0]), FLOW_GAP[1]))
         main_at = 0
         thick_total = 0
         for row in layers:
-            thick = max(self._main_cross(n)[0] for n in row)
+            thick = max(self._main_cross(n)[0] for n in row if n in self.size)
             for n in row:
+                if n not in self.size:   # a lane: straight past this layer
+                    c = int(round(center[n] - left))
+                    for end, at in (("<", main_at - LANE_CLEAR), (">", main_at + thick + LANE_CLEAR)):
+                        pos[n + end] = (c, at) if self.direction == "TB" else (at, c)
+                    continue
+                if flow is not None and len(row) > 1:
+                    mid = int(round(center[n] - left))
+                    if n in self.icon:   # links meet the icon, not the text under it
+                        x, y, w, h = self.icon[n]
+                        at = x + w / 2 if self.direction == "TB" else y + h / 2
+                        mid = int(round(center[n] - cross[n] / 2 - left + at))
+                    self.elbows.add(n)
+                    for end, at in (("<", main_at - LANE_CLEAR), (">", main_at + thick + LANE_CLEAR)):
+                        lane = f"elbow:{n}{end}"
+                        pos[lane] = (mid, at) if self.direction == "TB" else (at, mid)
+                        self.lanes_in.setdefault(container, []).append(lane)
                 c = int(round(center[n] - cross[n] / 2 - left))
                 if self.direction == "TB":
                     pos[n] = (c, main_at)
                 else:
                     pos[n] = (main_at + (thick - self.size[n][0]) // 2, c)
             thick_total = main_at + thick
-            main_at += thick + LAYER_GAP[self.direction]
-        extent = max(pos[n][0 if self.direction == "TB" else 1] + cross[n] for n in comp)
+            main_at += thick + gap
+        extent = int(math.ceil(max(center[n] + half[n] for n in center) - left))
         return (pos, extent, thick_total) if self.direction == "TB" else (pos, thick_total, extent)
 
-    def _wrap_layers(self, layers: List[List[str]]) -> List[List[str]]:
+    def _wrap_layers(self, layers: List[List[str]], flow: bool = False) -> List[List[str]]:
         """Split a layer that would be far wider than it is tall (40 access
         switches under one core, a dozen peered sites) into several rows,
         keeping the order crossing reduction chose."""
@@ -394,7 +540,8 @@ class _Engine:
                 continue
             cross = [self._main_cross(n)[1] for n in row]
             area = sum(self._main_cross(n)[0] * c for n, c in zip(row, cross))
-            limit = max(MAX_ROW, max(cross), int(math.sqrt(area) * 2.5))
+            longest = MAX_FLOW_COLUMN if flow and self.direction == "LR" else MAX_ROW
+            limit = max(longest, max(cross), int(math.sqrt(area) * 2.5))
             chunk: List[str] = []
             used = 0
             for n, c in zip(row, cross):
@@ -582,10 +729,14 @@ class _Engine:
             boxes[nid] = Box(nid, self.vclass[nid], x, y, w_, h_, container, self.lines[nid],
                              self.header.get(nid, 0), (x + ix, y + iy, iw, ih), self.parent[nid])
             order.append(nid)
+            for lane in self.lanes_in.get(nid, []):
+                self.lane_at[lane] = (x + self.rel[lane][0], y + self.rel[lane][1])
             for k in self.kids.get(nid, []):
                 rx, ry = self.rel[k]
                 place(k, x + rx, y + ry)
 
+        for lane in self.lanes_in.get(None, []):
+            self.lane_at[lane] = (MARGIN + pos[lane][0], top + pos[lane][1])
         for nid in roots:
             px, py = pos[nid]
             place(nid, MARGIN + px, top + py)
@@ -594,6 +745,23 @@ class _Engine:
         out = Layout(boxes, order, [], [], width, height, self.title, self.direction)
         out.routes, out.skipped = self._routes(boxes)
         return out
+
+    def _bends(self, link: Link, boxes: Dict[str, Box]) -> Tuple[List[Point], int]:
+        """The points a link passes through between its ends, and 1 if the
+        last of them only straightens it into its target."""
+        a, b = self.lifted[link.id]
+        bends = [self.lane_at[p] for p in self.lanes.get((a, b), [])
+                 or list(reversed(self.lanes.get((b, a), [])))]
+        axis = 1 if self.direction == "TB" else 0
+        ahead = (boxes[b].x, boxes[b].y)[axis] > (boxes[a].x, boxes[a].y)[axis]
+        # Only at an end that is the block itself: inside a container, the
+        # middle of the box isn't where the link comes out.
+        if a in self.elbows and link.source == a:
+            bends.insert(0, self.lane_at[f"elbow:{a}{'>' if ahead else '<'}"])
+        if b in self.elbows and link.target == b:
+            bends.append(self.lane_at[f"elbow:{b}{'<' if ahead else '>'}"])
+            return bends, 1
+        return bends, 0
 
     def _routes(self, boxes: Dict[str, Box]) -> Tuple[List[Route], List[str]]:
         groups: Dict[Tuple[str, str], List[Link]] = {}
@@ -612,7 +780,14 @@ class _Engine:
                 ca, cb = _center(ra), _center(rb)
                 offset = (i - (n - 1) / 2) * PARALLEL_SPREAD
                 waypoint = None
-                if offset:
+                bends, straight_end = self._bends(link, boxes)
+                leg = max(0, len(bends) - straight_end)
+                if bends:
+                    shift = int(round(offset / 2))
+                    bends = [(px + shift, py) if self.direction == "TB" else (px, py + shift)
+                             for px, py in bends]
+                    points = [_clip(ra, bends[0]), *bends, _clip(rb, bends[-1])]
+                elif offset:
                     dx, dy = cb[0] - ca[0], cb[1] - ca[1]
                     length = math.hypot(dx, dy) or 1.0
                     mid = ((ca[0] + cb[0]) / 2 - dy / length * offset,
@@ -621,7 +796,12 @@ class _Engine:
                     points = [_clip(ra, waypoint), waypoint, _clip(rb, waypoint)]
                 else:
                     points = [_clip(ra, _round(cb)), _clip(rb, _round(ca))]
-                route = Route(link, points, waypoint)
+                route = Route(link, points, waypoint, bends, leg)
+                if link.kind in styles.FLOW_KINDS:
+                    points[0], route.source_side = _past_caption(
+                        boxes[link.source], points[0], points[1], self.direction)
+                    points[-1], route.target_side = _past_caption(
+                        boxes[link.target], points[-1], points[-2], self.direction)
                 _place_end_labels(route, boxes[link.source], boxes[link.target])
                 routes.append(route)
         return routes, skipped
@@ -707,6 +887,41 @@ def _center(r: Rect) -> Tuple[float, float]:
 
 def _round(p: Tuple[float, float]) -> Point:
     return (int(round(p[0])), int(round(p[1])))
+
+
+def label_point(route: Route) -> Tuple[float, float, float]:
+    """Where a link's middle label goes, as a point and a fraction of the
+    length. A bent link takes the middle of its last slanted stretch, the
+    one part it shares with no other link."""
+    pts = route.points
+    if route.waypoint is not None:
+        return (*route.waypoint, 0.5)
+    lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:])]
+    total = sum(lengths) or 1.0
+    i = route.label_leg
+    a, b = pts[i], pts[i + 1]
+    return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (sum(lengths[:i]) + lengths[i] / 2) / total)
+
+
+def _past_caption(box: Box, start: Point, toward: Point, direction: str
+                  ) -> Tuple[Point, Optional[Tuple[str, int]]]:
+    """Where a link should meet a box whose text sits under its icon: where
+    it does already, unless the line would then cross the text."""
+    x, y, w, h = box.icon
+    bottom = y + h
+    if box.container or box.y + box.h <= bottom + 1 or toward[1] <= bottom:
+        return start, None
+    if start[1] < bottom:                # leaves by the side; does it clear the text?
+        t = (bottom - start[1]) / (toward[1] - start[1])
+        at = start[0] + (toward[0] - start[0]) * t
+        if not box.x < at < box.x + box.w:
+            return start, None
+    if direction == "TB":
+        return (int(round(x + w / 2)), box.y + box.h), ("bottom", box.y + box.h - bottom)
+    middle = int(round(y + h / 2))
+    if toward[0] >= x + w / 2:
+        return (box.x + box.w, middle), ("right", box.x + box.w - x - w)
+    return (box.x, middle), ("left", x - box.x)
 
 
 def _place_end_labels(route: Route, source: Box, target: Box) -> None:

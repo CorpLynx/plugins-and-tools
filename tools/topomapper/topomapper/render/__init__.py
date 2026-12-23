@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from ..hygiene import stdout_file, untracked_hint, write_private
 from ..model import Topology
+from .views import VIEWS, apply_view
 
 HELP = "Draw a topology as draw.io, SVG, Mermaid or Graphviz DOT."
 PRODUCES_TOPOLOGY = False
@@ -32,8 +33,12 @@ def add_arguments(parser) -> None:
                         help="output format (default: from the -o extension, else drawio)")
     parser.add_argument("-o", "--output", default="-",
                         help="where to write the diagram (default: stdout)")
-    parser.add_argument("--direction", choices=("TB", "LR"), default="TB",
-                        help="top-to-bottom (default) or left-to-right reading order")
+    parser.add_argument("--direction", choices=("TB", "LR"),
+                        help="top-to-bottom or left-to-right reading order (default: top to bottom, "
+                             "or what suits the view)")
+    parser.add_argument("--view", choices=VIEWS, default="auto",
+                        help="for containers: networks, traffic, dependencies or all (default: "
+                             "networks, or traffic when there are none)")
     parser.add_argument("--title", default="", help="title drawn above the diagram")
     parser.add_argument("--no-link-labels", action="store_true",
                         help="leave ports, subnets and VPN/VIF IDs off the links")
@@ -46,11 +51,18 @@ def infer_format(path: Optional[str]) -> str:
     return EXTENSIONS.get(os.path.splitext(path)[1].lower(), "drawio")
 
 
-def render(topology: Topology, fmt: str = "drawio", *, direction: str = "TB", title: str = "",
-           link_labels: bool = True, **unknown: Any) -> str:
-    """Render `topology` as `fmt` ("drawio", "svg", "mermaid" or "dot")."""
+def render(topology: Topology, fmt: str = "drawio", *, direction: Optional[str] = None,
+           title: str = "", link_labels: bool = True, view: str = "auto", **unknown: Any) -> str:
+    """Render `topology` as `fmt` ("drawio", "svg", "mermaid" or "dot").
+    `view` picks what a container topology shows (see `views.py`) and
+    supplies the title and direction when they aren't given."""
     if unknown:
         raise TypeError(f"unknown render option(s): {', '.join(sorted(unknown))}")
+    topology = apply_view(topology, view)
+    if topology.meta.get("view"):
+        title = title or str(topology.meta.get("title") or "")
+        direction = direction or str(topology.meta.get("direction") or "TB")
+    direction = direction or "TB"
     if direction not in ("TB", "LR"):
         raise ValueError(f"unknown direction {direction!r} (expected TB or LR)")
     if fmt in ("drawio", "svg"):
@@ -75,7 +87,7 @@ def run(args) -> int:
         topo = Topology.load(args.input)
     fmt = args.format or infer_format(args.output)
     text = render(topo, fmt, direction=args.direction, title=args.title,
-                  link_labels=not args.no_link_labels)
+                  link_labels=not args.no_link_labels, view=args.view)
     anonymized = bool(topo.meta.get("anonymized"))
     if not args.output or args.output == "-":
         sys.stdout.write(text)

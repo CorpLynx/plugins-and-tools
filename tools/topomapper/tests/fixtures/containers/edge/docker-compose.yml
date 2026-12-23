@@ -1,0 +1,9 @@
+services:
+  blog:
+    image: ghost:5
+    networks: [edge]
+    expose: ["2368"]
+  db:
+    image: mysql:8
+networks:
+  edge: {external: true}

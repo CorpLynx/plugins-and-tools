@@ -10,7 +10,7 @@ import ipaddress
 import re
 from typing import Any, List, Tuple
 
-from ..model import (LINK_DX_VIF, LINK_DXGW_ASSOCIATION, LINK_L3, LINK_PHYSICAL, LINK_SEGMENT,
+from ..model import (LINK_DEPENDS, LINK_PUBLISH, LINK_ROUTE, LINK_DX_VIF, LINK_DXGW_ASSOCIATION, LINK_L3, LINK_PHYSICAL, LINK_SEGMENT,
                      LINK_STITCH, LINK_TGW_ATTACHMENT, LINK_TGW_PEERING, LINK_VPC_PEERING,
                      LINK_VPN, Link, Node)
 
@@ -121,12 +121,82 @@ def _details(node: Node) -> List[str]:
                 *_port_lines(a.get("open_ports"))]
     if k == "segment":
         return [_join(a.get("subnet"))]
+    if k in ("workload", "ingress"):
+        return _workload_lines(a)
+    if k == "container-host":
+        return [_join(a.get("addresses")) if len(a.get("addresses") or []) <= 2
+                else _join(a["addresses"][:2]) + ", …"]
+    if k == "container-group":
+        return [_join(a.get("subnet"))]
+    if k == "container-network":
+        return [_join(a.get("subnets")), "internal" if a.get("internal") else ""]
+    if k == "external":
+        return [_join(a.get("note"))]
     if k == "aws-resource":
         return [short_type(a.get("resource_type"))]
     if k == "aws-service":
         count = a.get("resources")
         return [f"{count} resource{'s' if count != 1 else ''}" if count else ""]
     return []
+
+
+_VAGUE = {"server", "app", "web", "api", "ui", "backend", "frontend", "core", "agent", "client", "main"}
+
+
+def short_image(image: Any) -> str:
+    """"docker.io/library/postgres:16-alpine@sha256:…" -> "postgres:16-alpine"."""
+    parts = str(image or "").split("@")[0].split("/")
+    name = parts[-1]
+    if len(parts) > 1 and name.split(":")[0] in _VAGUE and "." not in parts[-2]:
+        name = f"{parts[-2]}/{name}"     # vaultwarden/server says more than server
+    return name[:-7] if name.endswith(":latest") else name
+
+
+PUBLISHED_PER_LINE = 4
+
+
+def _workload_lines(a: Any) -> List[str]:
+    """What a workload is, then how to reach it, then anything about it
+    that a reader should notice."""
+    status, health = str(a.get("status") or ""), str(a.get("health") or "")
+    kind = str(a.get("workload_type") or "")
+    replicas = a.get("replicas")
+    count = f"×{replicas}" if replicas is not None else ""
+    out = [_join(a.get("problem"))] if a.get("missing") else []
+    if kind == "ingress":
+        out.append(" · ".join(x for x in ("ingress", _join(a.get("ingress_class")),
+                                          _join(a.get("scheme"))) if x))
+    else:
+        out.append(" · ".join(x for x in (short_image(a.get("image")), count) if x))
+        out.append("" if kind in ("", "container", "service", "Deployment") else kind)
+    out.append(" ".join(x for x in (f"in {a['in_group']}" if a.get("in_group") else "",
+                                    f"on {a['on_host']}" if a.get("on_host") else "") if x))
+    by_audience: dict = {}
+    for p in a.get("ports") or []:
+        if isinstance(p, dict) and (p.get("front_port") or p.get("host_port")) and kind != "ingress":
+            by_audience.setdefault(p.get("audience"), []).append(
+                (p.get("front_port") or p["host_port"], p.get("protocol") or "tcp"))
+    for audience in ("internet", "network", "tailnet", "host"):
+        if audience in by_audience:
+            from ..containers.estate import port_texts
+            texts = port_texts(by_audience[audience])
+            more = f" +{len(texts) - PUBLISHED_PER_LINE}" if len(texts) > PUBLISHED_PER_LINE else ""
+            prefix = {"network": "", "host": "host only "}.get(audience, f"{audience} ")
+            out.append(prefix + " ".join(texts[:PUBLISHED_PER_LINE]) + more)
+    mode = str(a.get("network_mode") or "")
+    out.append({"host": "host network", "none": "no network"}.get(
+        mode, f"shares {mode[10:]}'s network" if mode.startswith("container:") else ""))
+    if a.get("on_networks"):
+        out.append("on " + _join(a["on_networks"]))
+    if a.get("off_network"):
+        out.append(f"not on {a['off_network']}")
+    if status and status != "running":
+        out.append(f"[{status}]")
+    elif health == "unhealthy":
+        out.append("[unhealthy]")
+    out.append(" · ".join(x for x in ("privileged" if a.get("privileged") else "",
+                                      "engine socket" if a.get("engine_socket") else "") if x))
+    return out
 
 
 def short_type(resource_type: Any) -> str:
@@ -136,6 +206,7 @@ def short_type(resource_type: Any) -> str:
     return words.replace("-", " ").replace("_", " ").lower()
 
 
+ROUTE_HOSTS = 3     # hostnames on a route's line; the tooltip lists them all
 PORT_LINES = 5      # lines of ports on a label; the tooltip lists them all
 PORTS_PER_LINE = 2
 
@@ -266,6 +337,17 @@ def _middle(link: Link) -> List[str]:
         return [_join(a.get("vif_id")), detail]
     if k == LINK_DXGW_ASSOCIATION:
         return [_join(a.get("association_id"))]
+    if k == LINK_ROUTE:
+        hosts = [str(h) for h in a.get("hosts") or []]
+        shown = hosts if len(hosts) <= ROUTE_HOSTS else hosts[:ROUTE_HOSTS - 1] + [
+            f"+{len(hosts) - ROUTE_HOSTS + 1} more"]
+        return shown + ([f"[{a['problem']}]"] if a.get("problem") else [])
+    if k == LINK_PUBLISH:
+        ports = a.get("ports") or []
+        return [" ".join(ports[:4]) + (f" +{len(ports) - 4}" if len(ports) > 4 else "")]
+    if k == LINK_DEPENDS:
+        evidence = [str(e) for e in a.get("evidence") or []]
+        return ["shares its network"] if "shares its network" in evidence else []
     if k == LINK_STITCH:
         return [" ".join(x for x in (_join(a.get("rule")), _join(a.get("address"))) if x)]
     return []

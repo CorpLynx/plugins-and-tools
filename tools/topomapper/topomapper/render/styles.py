@@ -13,7 +13,8 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from ..model import (AWS_ACCOUNT, AWS_AZ, AWS_BEDROCK, AWS_IAM, AWS_ORG, AWS_ORG_POLICY, AWS_ORG_ROOT, AWS_OU,
+from ..model import (CTR_GROUP, CTR_HOST, CTR_INGRESS, CTR_NETWORK, CTR_WORKLOAD, LINK_DEPENDS,
+                     LINK_NETWORK, LINK_PUBLISH, LINK_ROUTE, AWS_ACCOUNT, AWS_AZ, AWS_BEDROCK, AWS_IAM, AWS_ORG, AWS_ORG_POLICY, AWS_ORG_ROOT, AWS_OU,
                      AWS_REGION, AWS_SERVICE, AWS_SUBNET, AWS_VPC, LINK_DX_VIF, LINK_POLICY,
                      LINK_RELATED, LINK_TRUST,
                      LINK_DXGW_ASSOCIATION, LINK_L3, LINK_PHYSICAL, LINK_SEGMENT, LINK_STITCH,
@@ -21,7 +22,8 @@ from ..model import (AWS_ACCOUNT, AWS_AZ, AWS_BEDROCK, AWS_IAM, AWS_ORG, AWS_ORG
                      LINK_VPN, NET_DEVICE, NET_EXTERNAL, NET_SEGMENT, NET_SITE, Link, Topology)
 
 CONTAINER_KINDS = frozenset({AWS_ORG, AWS_ORG_ROOT, AWS_OU, AWS_ACCOUNT, AWS_REGION, AWS_VPC,
-                             AWS_AZ, AWS_SUBNET, AWS_BEDROCK, AWS_IAM, AWS_SERVICE, NET_SITE})
+                             AWS_AZ, AWS_SUBNET, AWS_BEDROCK, AWS_IAM, AWS_SERVICE, NET_SITE,
+                             CTR_HOST, CTR_GROUP})
 
 AWS_LEAF_KINDS = frozenset({
     "internet-gateway", "egress-only-internet-gateway", "nat-gateway", "vpc-endpoint",
@@ -74,11 +76,19 @@ SHAPES: Dict[str, Shape] = {
     "server": Shape(28, 50, 5),
     "phone": Shape(58, 50, 5),
     "wireless-ap": Shape(50, 50, 5),
+    "container-network": Shape(120, 36, 2, boxed=True),
+    "ingress": Shape(64, 50, 3),
+    "proxy": Shape(64, 50, 3),
+    "workload": Shape(100, 40, 4, boxed=True),
+    "database": Shape(100, 48, 5, boxed=True),
+    "missing": Shape(100, 40, 5, boxed=True),
+    "upstream": Shape(100, 40, 5, boxed=True),
 }
 CONTAINER_TIER = 3
 
 CONTAINER_CLASSES = ("organization", "org-root", "ou", "account", "region", "vpc", "az", "bedrock", "iam",
-                     "subnet-public", "subnet-private", "site", "group", "aws-service")
+                     "subnet-public", "subnet-private", "site", "group", "aws-service", "container-host",
+                     "container-group", "container-zone")
 
 # Colours shared by the SVG renderer (draw.io uses its own built-in styles).
 CONTAINER_COLORS: Dict[str, tuple] = {
@@ -97,6 +107,9 @@ CONTAINER_COLORS: Dict[str, tuple] = {
     "site": ("#7D8998", "none", False, "#5A6C86"),
     "group": ("#5A6C86", "none", True, "#5A6C86"),
     "aws-service": ("#7D8998", "none", True, "#232F3E"),
+    "container-host": ("#326CE5", "none", False, "#2456B8"),
+    "container-group": ("#7D8998", "#F7F9FB", False, "#3F4E63"),
+    "container-zone": ("#6C8EBF", "none", True, "#3E6296"),
 }
 
 
@@ -122,7 +135,15 @@ LINK_LOOKS: Dict[str, LinkLook] = {
     LINK_POLICY: LinkLook("#E7157B", 1, "4 3"),
     LINK_TRUST: LinkLook("#DD344C", 1.5, "6 3"),
     LINK_RELATED: LinkLook("#879196", 1, "3 3"),
+    LINK_NETWORK: LinkLook("#6C8EBF", 1.5),
+    LINK_ROUTE: LinkLook("#326CE5", 1.5),
+    LINK_PUBLISH: LinkLook("#333333", 1.5),
+    LINK_DEPENDS: LinkLook("#5A6C86", 1.5, "6 4"),
 }
+# Links with a reading direction, source first (a container network's ID sorts
+# before its members'). A group linked only by these is laid out along that
+# direction instead of by distance from the edge of the network.
+FLOW_KINDS = frozenset({LINK_ROUTE, LINK_PUBLISH, LINK_DEPENDS, LINK_NETWORK})
 DEFAULT_LINK_LOOK = LinkLook("#666666", 1.5)
 
 
@@ -132,6 +153,9 @@ def link_look(link: Link) -> LinkLook:
 
 _CORE_RE = re.compile(r"core|dist|agg|spine|backbone")
 _ACCESS_RE = re.compile(r"acc|leaf|idf|floor|edge")
+_DATABASE_RE = re.compile(r"^(postg|pgvector|timescale|mysql|mariadb|mongo|redis|valkey|keydb|memcached|influx|"
+                          r"elasticsearch|opensearch|clickhouse|cassandra|couch|cockroach|mssql|neo4j|"
+                          r"qdrant|milvus|etcd|minio)")
 _WLC_RE = re.compile(r"wlc|controller|9800|5520|3504|8540")
 _DEVICE_ROLES = {"router": "router", "firewall": "firewall", "load-balancer": "load-balancer",
                  "server": "server", "phone": "phone"}
@@ -184,6 +208,8 @@ def _base_class(topo: Topology, nid: str, has_kids: bool) -> str:
         return "account-management" if node.attrs.get("management") else "account-leaf"
     if kind == AWS_ORG_POLICY:
         return "org-policy"
+    if kind == CTR_GROUP and node.attrs.get("zone"):
+        return "container-zone"
     if kind in CONTAINER_KINDS:
         return kind
     if has_kids:
@@ -193,7 +219,13 @@ def _base_class(topo: Topology, nid: str, has_kids: bool) -> str:
     if kind == NET_SEGMENT:
         return "segment"
     if kind == NET_EXTERNAL:
-        return "external"
+        return "upstream" if node.attrs.get("upstream") else "external"
+    if kind == CTR_WORKLOAD:
+        image = str(node.attrs.get("image") or "").split("@")[0].rsplit("/", 1)[-1].lower()
+        return ("missing" if node.attrs.get("missing") else "proxy" if node.attrs.get("proxy")
+                else "database" if _DATABASE_RE.match(image) and "exporter" not in image else "workload")
+    if kind in (CTR_INGRESS, CTR_NETWORK):
+        return kind
     if kind == NET_DEVICE:
         role = str(node.attrs.get("role") or "unknown")
         if role in _DEVICE_ROLES:
