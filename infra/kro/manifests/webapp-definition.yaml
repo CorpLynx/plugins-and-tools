@@ -1,0 +1,23 @@
+# Kro Manifests
+# Place all primary Kubernetes YAML definitions for custom resource definitions (CRDs)
+# and ResourceGraphDefinition instances here.
+
+apiVersion: k8s.io/v1alpha1
+kind: ResourceGraphDefinition
+metadata:
+  name: webapp-definition
+spec:
+  description: Defines a standard web application stack with service discovery and database connectivity.
+  resources:
+    - name: frontend
+      type: Deployment
+      image: myregistry/frontend:latest
+      replicas: 2
+    - name: backend
+      type: Deployment
+      image: myregistry/backend:latest
+      replicas: 3
+    - name: database
+      type: Service
+      kind: PostgreSQLCluster # Placeholder for a cloud resource type
+      size: medium

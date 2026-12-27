@@ -1,0 +1,11 @@
+# Kro Deployment Values
+# Customize these values for deploying kro resources.
+
+kro:
+  namespace: default
+  image-tag: "v0.1.0" # Placeholder version tag
+
+resources:
+  default-service:
+    port: 8080
+    replicas: 2
